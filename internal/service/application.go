@@ -1,0 +1,207 @@
+package service
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"strings"
+
+	"github.com/google/uuid"
+
+	"github.com/kapps45/job-tracker/internal/domain"
+	"github.com/kapps45/job-tracker/internal/repository/postgres"
+)
+
+// ApplicationService holds the business rules of the tracker.
+type ApplicationService interface {
+	Create(ctx context.Context, in domain.CreateApplicationInput) (domain.Application, error)
+	List(ctx context.Context) ([]domain.Application, error)
+	GetByID(ctx context.Context, id uuid.UUID) (domain.Application, error)
+	Update(ctx context.Context, id uuid.UUID, in domain.UpdateApplicationInput) (domain.Application, error)
+	Delete(ctx context.Context, id uuid.UUID) error
+}
+
+type applicationService struct {
+	repo postgres.ApplicationRepository
+}
+
+// NewApplicationService builds a service on top of the given repository.
+func NewApplicationService(repo postgres.ApplicationRepository) ApplicationService {
+	return &applicationService{repo: repo}
+}
+
+func (s *applicationService) Create(ctx context.Context, in domain.CreateApplicationInput) (domain.Application, error) {
+	normalized, err := normalizeCreate(in)
+	if err != nil {
+		return domain.Application{}, err
+	}
+	return s.repo.Create(ctx, normalized)
+}
+
+func (s *applicationService) List(ctx context.Context) ([]domain.Application, error) {
+	return s.repo.List(ctx)
+}
+
+func (s *applicationService) GetByID(ctx context.Context, id uuid.UUID) (domain.Application, error) {
+	if err := validateID(id); err != nil {
+		return domain.Application{}, err
+	}
+	return s.repo.GetByID(ctx, id)
+}
+
+func (s *applicationService) Update(ctx context.Context, id uuid.UUID, in domain.UpdateApplicationInput) (domain.Application, error) {
+	if err := validateID(id); err != nil {
+		return domain.Application{}, err
+	}
+
+	normalized, err := normalizeUpdate(in)
+	if err != nil {
+		return domain.Application{}, err
+	}
+
+	// A missing status must not reset the pipeline stage, so the current one is
+	// carried over. This also guarantees a 404 before any write attempt.
+	current, err := s.repo.GetByID(ctx, id)
+	if err != nil {
+		return domain.Application{}, err
+	}
+	if normalized.Status == nil {
+		status := current.Status
+		normalized.Status = &status
+	}
+
+	return s.repo.Update(ctx, id, normalized)
+}
+
+func (s *applicationService) Delete(ctx context.Context, id uuid.UUID) error {
+	if err := validateID(id); err != nil {
+		return err
+	}
+	return s.repo.Delete(ctx, id)
+}
+
+func validateID(id uuid.UUID) error {
+	if id == uuid.Nil {
+		return fmt.Errorf("%w: id is required", domain.ErrValidation)
+	}
+	return nil
+}
+
+func normalizeCreate(in domain.CreateApplicationInput) (domain.CreateApplicationInput, error) {
+	company, err := requiredField("company", in.Company)
+	if err != nil {
+		return domain.CreateApplicationInput{}, err
+	}
+	position, err := requiredField("position", in.Position)
+	if err != nil {
+		return domain.CreateApplicationInput{}, err
+	}
+
+	status := in.Status
+	if status == "" {
+		status = domain.StatusApplied
+	}
+	if !status.Valid() {
+		return domain.CreateApplicationInput{}, invalidStatusError(status)
+	}
+
+	vacancyURL, err := normalizeVacancyURL(in.VacancyURL)
+	if err != nil {
+		return domain.CreateApplicationInput{}, err
+	}
+	if err := validateSalaries(in.SalaryMin, in.SalaryMax); err != nil {
+		return domain.CreateApplicationInput{}, err
+	}
+
+	in.Company = company
+	in.Position = position
+	in.VacancyURL = vacancyURL
+	in.Status = status
+	return in, nil
+}
+
+func normalizeUpdate(in domain.UpdateApplicationInput) (domain.UpdateApplicationInput, error) {
+	company, err := requiredField("company", in.Company)
+	if err != nil {
+		return domain.UpdateApplicationInput{}, err
+	}
+	position, err := requiredField("position", in.Position)
+	if err != nil {
+		return domain.UpdateApplicationInput{}, err
+	}
+
+	if in.Status != nil {
+		status := domain.Status(strings.TrimSpace(string(*in.Status)))
+		if status == "" {
+			in.Status = nil
+		} else if !status.Valid() {
+			return domain.UpdateApplicationInput{}, invalidStatusError(status)
+		} else {
+			in.Status = &status
+		}
+	}
+
+	vacancyURL, err := normalizeVacancyURL(in.VacancyURL)
+	if err != nil {
+		return domain.UpdateApplicationInput{}, err
+	}
+	if err := validateSalaries(in.SalaryMin, in.SalaryMax); err != nil {
+		return domain.UpdateApplicationInput{}, err
+	}
+
+	in.Company = company
+	in.Position = position
+	in.VacancyURL = vacancyURL
+	return in, nil
+}
+
+func requiredField(name, value string) (string, error) {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return "", fmt.Errorf("%w: %s is required", domain.ErrValidation, name)
+	}
+	return trimmed, nil
+}
+
+func invalidStatusError(status domain.Status) error {
+	allowed := make([]string, 0, len(domain.Statuses()))
+	for _, s := range domain.Statuses() {
+		allowed = append(allowed, s.String())
+	}
+	return fmt.Errorf("%w: status %q is not supported, allowed values: %s",
+		domain.ErrValidation, status, strings.Join(allowed, ", "))
+}
+
+func normalizeVacancyURL(raw *string) (*string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+
+	trimmed := strings.TrimSpace(*raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("%w: vacancy_url is not a valid URL", domain.ErrValidation)
+	}
+	if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return nil, fmt.Errorf("%w: vacancy_url must be an absolute http(s) URL", domain.ErrValidation)
+	}
+
+	return &trimmed, nil
+}
+
+func validateSalaries(min, max *int) error {
+	if min != nil && *min < 0 {
+		return fmt.Errorf("%w: salary_min must not be negative", domain.ErrValidation)
+	}
+	if max != nil && *max < 0 {
+		return fmt.Errorf("%w: salary_max must not be negative", domain.ErrValidation)
+	}
+	if min != nil && max != nil && *min > *max {
+		return fmt.Errorf("%w: salary_min must not be greater than salary_max", domain.ErrValidation)
+	}
+	return nil
+}
