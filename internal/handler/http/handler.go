@@ -3,22 +3,31 @@ package httphandler
 import (
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/google/uuid"
 
+	"github.com/kapps45/job-tracker/internal/domain"
 	"github.com/kapps45/job-tracker/internal/service"
 )
 
 // NewRouter wires the HTTP routes together with the middleware chain.
-func NewRouter(svc service.ApplicationService, logger *slog.Logger) http.Handler {
+// Public auth routes are open; every /applications* route is wrapped with
+// AuthMiddleware.
+func NewRouter(svc service.ApplicationService, auth service.AuthService, tokens *service.TokenManager, logger *slog.Logger) http.Handler {
 	h := &applicationHandler{svc: svc, logger: logger}
+	a := &authHandler{svc: auth, logger: logger}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /applications", h.create)
-	mux.HandleFunc("GET /applications", h.list)
-	mux.HandleFunc("GET /applications/{id}", h.get)
-	mux.HandleFunc("PUT /applications/{id}", h.update)
-	mux.HandleFunc("DELETE /applications/{id}", h.delete)
+	mux.HandleFunc("POST /auth/register", a.register)
+	mux.HandleFunc("POST /auth/login", a.login)
+
+	requireAuth := AuthMiddleware(tokens)
+	mux.Handle("POST /applications", requireAuth(http.HandlerFunc(h.create)))
+	mux.Handle("GET /applications", requireAuth(http.HandlerFunc(h.list)))
+	mux.Handle("GET /applications/{id}", requireAuth(http.HandlerFunc(h.get)))
+	mux.Handle("PUT /applications/{id}", requireAuth(http.HandlerFunc(h.update)))
+	mux.Handle("DELETE /applications/{id}", requireAuth(http.HandlerFunc(h.delete)))
 
 	return logRequests(logger, recoverPanics(logger, mux))
 }
@@ -29,13 +38,19 @@ type applicationHandler struct {
 }
 
 func (h *applicationHandler) create(w http.ResponseWriter, r *http.Request) {
+	userID, ok := userIDFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
 	var req createRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
 		return
 	}
 
-	app, err := h.svc.Create(r.Context(), req.toInput())
+	app, err := h.svc.Create(r.Context(), userID, req.toInput())
 	if err != nil {
 		h.writeServiceError(w, err)
 		return
@@ -45,7 +60,13 @@ func (h *applicationHandler) create(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *applicationHandler) list(w http.ResponseWriter, r *http.Request) {
-	apps, err := h.svc.List(r.Context())
+	userID, ok := userIDFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	apps, err := h.svc.List(r.Context(), userID)
 	if err != nil {
 		h.writeServiceError(w, err)
 		return
@@ -60,13 +81,19 @@ func (h *applicationHandler) list(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *applicationHandler) get(w http.ResponseWriter, r *http.Request) {
+	userID, ok := userIDFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
 	id, err := parseID(r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	app, err := h.svc.GetByID(r.Context(), id)
+	app, err := h.svc.GetByID(r.Context(), userID, id)
 	if err != nil {
 		h.writeServiceError(w, err)
 		return
@@ -76,6 +103,12 @@ func (h *applicationHandler) get(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *applicationHandler) update(w http.ResponseWriter, r *http.Request) {
+	userID, ok := userIDFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
 	id, err := parseID(r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -88,7 +121,7 @@ func (h *applicationHandler) update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	app, err := h.svc.Update(r.Context(), id, req.toInput())
+	app, err := h.svc.Update(r.Context(), userID, id, req.toInput())
 	if err != nil {
 		h.writeServiceError(w, err)
 		return
@@ -98,13 +131,19 @@ func (h *applicationHandler) update(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *applicationHandler) delete(w http.ResponseWriter, r *http.Request) {
+	userID, ok := userIDFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
 	id, err := parseID(r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	if err := h.svc.Delete(r.Context(), id); err != nil {
+	if err := h.svc.Delete(r.Context(), userID, id); err != nil {
 		h.writeServiceError(w, err)
 		return
 	}
@@ -129,4 +168,77 @@ func parseID(r *http.Request) (uuid.UUID, error) {
 		return uuid.Nil, errInvalidID
 	}
 	return id, nil
+}
+
+type authHandler struct {
+	svc    service.AuthService
+	logger *slog.Logger
+}
+
+type credentialsRequest struct {
+	Email    string `json:"email"`
+	Password string `json:"password"`
+}
+
+type registerResponse struct {
+	ID        uuid.UUID `json:"id"`
+	Email     string    `json:"email"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type loginResponse struct {
+	Token string `json:"token"`
+}
+
+func (h *authHandler) register(w http.ResponseWriter, r *http.Request) {
+	var req credentialsRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+		return
+	}
+
+	user, err := h.svc.Register(r.Context(), domain.RegisterInput{
+		Email:    req.Email,
+		Password: req.Password,
+	})
+	if err != nil {
+		h.writeAuthError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, registerResponse{
+		ID:        user.ID,
+		Email:     user.Email,
+		CreatedAt: user.CreatedAt,
+	})
+}
+
+func (h *authHandler) login(w http.ResponseWriter, r *http.Request) {
+	var req credentialsRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+		return
+	}
+
+	token, err := h.svc.Login(r.Context(), domain.LoginInput{
+		Email:    req.Email,
+		Password: req.Password,
+	})
+	if err != nil {
+		h.writeAuthError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, loginResponse{Token: token})
+}
+
+func (h *authHandler) writeAuthError(w http.ResponseWriter, err error) {
+	status, message := httpStatusForError(err)
+	switch {
+	case isContextError(err):
+		h.logger.Warn("request canceled or timed out", "error", err)
+	case status == http.StatusInternalServerError:
+		h.logger.Error("request failed", "error", err)
+	}
+	writeError(w, status, message)
 }

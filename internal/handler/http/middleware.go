@@ -1,11 +1,58 @@
 package httphandler
 
 import (
+	"context"
 	"log/slog"
 	"net/http"
 	"runtime/debug"
+	"strings"
 	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/kapps45/job-tracker/internal/service"
 )
+
+type contextKey string
+
+const userIDContextKey contextKey = "user_id"
+
+// userIDFromContext returns the authenticated user id set by AuthMiddleware.
+func userIDFromContext(ctx context.Context) (uuid.UUID, bool) {
+	id, ok := ctx.Value(userIDContextKey).(uuid.UUID)
+	return id, ok
+}
+
+// AuthMiddleware requires a valid "Authorization: Bearer <token>" header.
+// On success the user id from the token claims is stored in the request
+// context; otherwise the request is rejected with 401 Unauthorized.
+func AuthMiddleware(tokens *service.TokenManager) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			header := r.Header.Get("Authorization")
+			parts := strings.SplitN(header, " ", 2)
+			if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
+				writeError(w, http.StatusUnauthorized, "missing or invalid authorization header")
+				return
+			}
+
+			token := strings.TrimSpace(parts[1])
+			if token == "" {
+				writeError(w, http.StatusUnauthorized, "missing or invalid authorization header")
+				return
+			}
+
+			userID, err := tokens.Parse(token)
+			if err != nil {
+				writeError(w, http.StatusUnauthorized, "invalid or expired token")
+				return
+			}
+
+			ctx := context.WithValue(r.Context(), userIDContextKey, userID)
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}
+}
 
 // statusRecorder captures the response status code for logging.
 type statusRecorder struct {

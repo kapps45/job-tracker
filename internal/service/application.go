@@ -11,25 +11,27 @@ import (
 	"github.com/kapps45/job-tracker/internal/domain"
 )
 
-// ApplicationService holds the business rules of the tracker.
+// ApplicationService holds the business rules of the tracker. Every operation
+// is scoped to the owner user id.
 type ApplicationService interface {
-	Create(ctx context.Context, in domain.CreateApplicationInput) (domain.Application, error)
-	List(ctx context.Context) ([]domain.Application, error)
-	GetByID(ctx context.Context, id uuid.UUID) (domain.Application, error)
-	Update(ctx context.Context, id uuid.UUID, in domain.UpdateApplicationInput) (domain.Application, error)
-	Delete(ctx context.Context, id uuid.UUID) error
+	Create(ctx context.Context, userID uuid.UUID, in domain.CreateApplicationInput) (domain.Application, error)
+	List(ctx context.Context, userID uuid.UUID) ([]domain.Application, error)
+	GetByID(ctx context.Context, userID, id uuid.UUID) (domain.Application, error)
+	Update(ctx context.Context, userID, id uuid.UUID, in domain.UpdateApplicationInput) (domain.Application, error)
+	Delete(ctx context.Context, userID, id uuid.UUID) error
 }
 
 // ApplicationRepository is the persistence contract the service depends on.
-// Implementations must return domain.ErrNotFound when a row is missing.
+// Implementations must return domain.ErrNotFound when a row is missing or
+// belongs to another user.
 // It lives in the service layer so that the dependency points inwards:
 // the infrastructure package (postgres) adapts to this contract, not vice versa.
 type ApplicationRepository interface {
-	Create(ctx context.Context, in domain.CreateApplicationInput) (domain.Application, error)
-	List(ctx context.Context) ([]domain.Application, error)
-	GetByID(ctx context.Context, id uuid.UUID) (domain.Application, error)
-	Update(ctx context.Context, id uuid.UUID, in domain.UpdateApplicationInput) (domain.Application, error)
-	Delete(ctx context.Context, id uuid.UUID) error
+	Create(ctx context.Context, userID uuid.UUID, in domain.CreateApplicationInput) (domain.Application, error)
+	List(ctx context.Context, userID uuid.UUID) ([]domain.Application, error)
+	GetByID(ctx context.Context, userID, id uuid.UUID) (domain.Application, error)
+	Update(ctx context.Context, userID, id uuid.UUID, in domain.UpdateApplicationInput) (domain.Application, error)
+	Delete(ctx context.Context, userID, id uuid.UUID) error
 }
 
 type applicationService struct {
@@ -41,26 +43,38 @@ func NewApplicationService(repo ApplicationRepository) ApplicationService {
 	return &applicationService{repo: repo}
 }
 
-func (s *applicationService) Create(ctx context.Context, in domain.CreateApplicationInput) (domain.Application, error) {
+func (s *applicationService) Create(ctx context.Context, userID uuid.UUID, in domain.CreateApplicationInput) (domain.Application, error) {
+	if err := validateID(userID); err != nil {
+		return domain.Application{}, err
+	}
 	normalized, err := normalizeCreate(in)
 	if err != nil {
 		return domain.Application{}, err
 	}
-	return s.repo.Create(ctx, normalized)
+	return s.repo.Create(ctx, userID, normalized)
 }
 
-func (s *applicationService) List(ctx context.Context) ([]domain.Application, error) {
-	return s.repo.List(ctx)
+func (s *applicationService) List(ctx context.Context, userID uuid.UUID) ([]domain.Application, error) {
+	if err := validateID(userID); err != nil {
+		return nil, err
+	}
+	return s.repo.List(ctx, userID)
 }
 
-func (s *applicationService) GetByID(ctx context.Context, id uuid.UUID) (domain.Application, error) {
+func (s *applicationService) GetByID(ctx context.Context, userID, id uuid.UUID) (domain.Application, error) {
+	if err := validateID(userID); err != nil {
+		return domain.Application{}, err
+	}
 	if err := validateID(id); err != nil {
 		return domain.Application{}, err
 	}
-	return s.repo.GetByID(ctx, id)
+	return s.repo.GetByID(ctx, userID, id)
 }
 
-func (s *applicationService) Update(ctx context.Context, id uuid.UUID, in domain.UpdateApplicationInput) (domain.Application, error) {
+func (s *applicationService) Update(ctx context.Context, userID, id uuid.UUID, in domain.UpdateApplicationInput) (domain.Application, error) {
+	if err := validateID(userID); err != nil {
+		return domain.Application{}, err
+	}
 	if err := validateID(id); err != nil {
 		return domain.Application{}, err
 	}
@@ -73,14 +87,17 @@ func (s *applicationService) Update(ctx context.Context, id uuid.UUID, in domain
 	// A nil status (or any nil optional field) is carried over by the
 	// repository via COALESCE, so the whole update is a single atomic
 	// statement: no read-modify-write window and no lost concurrent updates.
-	return s.repo.Update(ctx, id, normalized)
+	return s.repo.Update(ctx, userID, id, normalized)
 }
 
-func (s *applicationService) Delete(ctx context.Context, id uuid.UUID) error {
+func (s *applicationService) Delete(ctx context.Context, userID, id uuid.UUID) error {
+	if err := validateID(userID); err != nil {
+		return err
+	}
 	if err := validateID(id); err != nil {
 		return err
 	}
-	return s.repo.Delete(ctx, id)
+	return s.repo.Delete(ctx, userID, id)
 }
 
 func validateID(id uuid.UUID) error {

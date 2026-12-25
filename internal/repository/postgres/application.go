@@ -13,42 +13,44 @@ import (
 )
 
 // ApplicationRepositoryPG implements the service.ApplicationRepository
-// contract on top of pgx.
+// contract on top of pgx. Every query is scoped by user_id, so rows owned by
+// another user are indistinguishable from missing ones.
 type ApplicationRepositoryPG struct {
 	pool *pgxpool.Pool
 }
 
-const applicationColumns = `id, company, position, vacancy_url, salary_min, salary_max, status, created_at, updated_at`
+const applicationColumns = `id, user_id, company, position, vacancy_url, salary_min, salary_max, status, created_at, updated_at`
 
 const (
 	queryInsertApplication = `
-		INSERT INTO applications (company, position, vacancy_url, salary_min, salary_max, status)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		INSERT INTO applications (user_id, company, position, vacancy_url, salary_min, salary_max, status)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
 		RETURNING ` + applicationColumns
 
 	queryListApplications = `
 		SELECT ` + applicationColumns + `
 		FROM applications
+		WHERE user_id = $1
 		ORDER BY created_at DESC, id`
 
 	queryGetApplication = `
 		SELECT ` + applicationColumns + `
 		FROM applications
-		WHERE id = $1`
+		WHERE id = $1 AND user_id = $2`
 
 	queryUpdateApplication = `
 		UPDATE applications
-		SET company = $2,
-		    position = $3,
-		    vacancy_url = COALESCE($4, vacancy_url),
-		    salary_min = COALESCE($5, salary_min),
-		    salary_max = COALESCE($6, salary_max),
-		    status = COALESCE($7, status),
+		SET company = $3,
+		    position = $4,
+		    vacancy_url = COALESCE($5, vacancy_url),
+		    salary_min = COALESCE($6, salary_min),
+		    salary_max = COALESCE($7, salary_max),
+		    status = COALESCE($8, status),
 		    updated_at = now()
-		WHERE id = $1
+		WHERE id = $1 AND user_id = $2
 		RETURNING ` + applicationColumns
 
-	queryDeleteApplication = `DELETE FROM applications WHERE id = $1`
+	queryDeleteApplication = `DELETE FROM applications WHERE id = $1 AND user_id = $2`
 )
 
 // NewApplicationRepository returns a repository backed by the given pool.
@@ -56,9 +58,10 @@ func NewApplicationRepository(pool *pgxpool.Pool) *ApplicationRepositoryPG {
 	return &ApplicationRepositoryPG{pool: pool}
 }
 
-// Create inserts a new application and returns the stored row.
-func (r *ApplicationRepositoryPG) Create(ctx context.Context, in domain.CreateApplicationInput) (domain.Application, error) {
+// Create inserts a new application owned by userID and returns the stored row.
+func (r *ApplicationRepositoryPG) Create(ctx context.Context, userID uuid.UUID, in domain.CreateApplicationInput) (domain.Application, error) {
 	row := r.pool.QueryRow(ctx, queryInsertApplication,
+		userID,
 		in.Company,
 		in.Position,
 		in.VacancyURL,
@@ -69,9 +72,9 @@ func (r *ApplicationRepositoryPG) Create(ctx context.Context, in domain.CreateAp
 	return scanApplication(row, "insert application")
 }
 
-// List returns all applications, newest first.
-func (r *ApplicationRepositoryPG) List(ctx context.Context) ([]domain.Application, error) {
-	rows, err := r.pool.Query(ctx, queryListApplications)
+// List returns all applications of userID, newest first.
+func (r *ApplicationRepositoryPG) List(ctx context.Context, userID uuid.UUID) ([]domain.Application, error) {
+	rows, err := r.pool.Query(ctx, queryListApplications, userID)
 	if err != nil {
 		return nil, fmt.Errorf("list applications: %w", err)
 	}
@@ -92,18 +95,19 @@ func (r *ApplicationRepositoryPG) List(ctx context.Context) ([]domain.Applicatio
 	return applications, nil
 }
 
-// GetByID returns a single application or domain.ErrNotFound.
-func (r *ApplicationRepositoryPG) GetByID(ctx context.Context, id uuid.UUID) (domain.Application, error) {
-	row := r.pool.QueryRow(ctx, queryGetApplication, id)
+// GetByID returns a single application owned by userID or domain.ErrNotFound.
+func (r *ApplicationRepositoryPG) GetByID(ctx context.Context, userID, id uuid.UUID) (domain.Application, error) {
+	row := r.pool.QueryRow(ctx, queryGetApplication, id, userID)
 	return scanApplication(row, "get application")
 }
 
-// Update replaces the mutable fields of an application and returns the stored row.
-// Nil optional fields and a nil status are carried over by COALESCE, so the
-// whole update is a single atomic statement.
-func (r *ApplicationRepositoryPG) Update(ctx context.Context, id uuid.UUID, in domain.UpdateApplicationInput) (domain.Application, error) {
+// Update replaces the mutable fields of an application owned by userID and
+// returns the stored row. Nil optional fields and a nil status are carried
+// over by COALESCE, so the whole update is a single atomic statement.
+func (r *ApplicationRepositoryPG) Update(ctx context.Context, userID, id uuid.UUID, in domain.UpdateApplicationInput) (domain.Application, error) {
 	row := r.pool.QueryRow(ctx, queryUpdateApplication,
 		id,
+		userID,
 		in.Company,
 		in.Position,
 		in.VacancyURL,
@@ -114,9 +118,9 @@ func (r *ApplicationRepositoryPG) Update(ctx context.Context, id uuid.UUID, in d
 	return scanApplication(row, "update application")
 }
 
-// Delete removes an application or returns domain.ErrNotFound.
-func (r *ApplicationRepositoryPG) Delete(ctx context.Context, id uuid.UUID) error {
-	tag, err := r.pool.Exec(ctx, queryDeleteApplication, id)
+// Delete removes an application owned by userID or returns domain.ErrNotFound.
+func (r *ApplicationRepositoryPG) Delete(ctx context.Context, userID, id uuid.UUID) error {
+	tag, err := r.pool.Exec(ctx, queryDeleteApplication, id, userID)
 	if err != nil {
 		return fmt.Errorf("delete application: %w", err)
 	}
@@ -144,6 +148,7 @@ func scanApplication(row pgx.Row, op string) (domain.Application, error) {
 
 	err := row.Scan(
 		&app.ID,
+		&app.UserID,
 		&app.Company,
 		&app.Position,
 		&app.VacancyURL,

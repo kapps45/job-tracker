@@ -2,9 +2,11 @@
 
 REST API для учёта откликов на вакансии: компания, позиция, ссылка на вакансию,
 вилка зарплат и текущий этап отбора от `applied` до `offer`/`rejected`.
+У каждого пользователя свой набор откликов: доступ к чужим записям закрыт.
 
-Стек: Go (стандартный `net/http`, `log/slog`), PostgreSQL 16, `pgx/v5`, миграции
-в формате [goose](https://github.com/pressly/goose).
+Стек: Go (стандартный `net/http`, `log/slog`), PostgreSQL 16, `pgx/v5`, JWT
+(`github.com/golang-jwt/jwt/v5`, HS256), bcrypt, миграции в формате
+[goose](https://github.com/pressly/goose).
 
 ## Структура проекта
 
@@ -12,16 +14,17 @@ REST API для учёта откликов на вакансии: компан�
 cmd/api/                       точка входа: конфиг, slog, пул БД, graceful shutdown
 internal/config/               загрузка настроек из env
 internal/domain/               модели, DTO, статусы, доменные ошибки
-internal/repository/postgres/  интерфейс ApplicationRepository и реализация на pgx
-internal/service/              ApplicationService: валидация и бизнес-логика
-internal/handler/http/         роутинг net/http, JSON, middleware (логи, recover)
+internal/repository/postgres/  реализации репозиториев на pgx (users, applications)
+internal/service/              ApplicationService, AuthService, TokenManager, интерфейсы репозиториев
+internal/handler/http/         роутинг net/http, JWT-middleware, JSON, логи, recover
 migrations/                    SQL-миграции goose
 docker-compose.yml             PostgreSQL 16 для локальной разработки
 ```
 
 Слои связаны в одном направлении: `handler → service → repository → БД`.
-Интерфейсы объявлены на стороне потребителя-соседа, глобального состояния нет:
-логгер, пул соединений и конфиг передаются явно.
+Интерфейсы репозиториев объявлены в `internal/service`, реализации — в
+`internal/repository/postgres`. Глобального состояния нет: логгер, пул
+соединений, конфиг и менеджер токенов передаются явно.
 
 ## Статусы
 
@@ -50,10 +53,14 @@ cp .env.example .env
 set -a && source .env && set +a
 ```
 
-| Переменная  | По умолчанию                                                       | Назначение                  |
-|-------------|--------------------------------------------------------------------|-----------------------------|
-| `DB_DSN`    | `postgres://postgres:postgres@localhost:5432/job_tracker?sslmode=disable` | строка подключения к PostgreSQL |
-| `HTTP_PORT` | `8080`                                                             | порт HTTP-сервера           |
+| Переменная   | По умолчанию                                                             | Назначение                       |
+|--------------|--------------------------------------------------------------------------|----------------------------------|
+| `DB_DSN`     | `postgres://postgres:postgres@localhost:5432/job_tracker?sslmode=disable` | строка подключения к PostgreSQL  |
+| `HTTP_PORT`  | `8080`                                                                   | порт HTTP-сервера                |
+| `JWT_SECRET` | — (обязательна)                                                          | секрет подписи JWT; без него сервер не стартует |
+
+Для локальной разработки секрет можно сгенерировать так:
+`openssl rand -hex 32`.
 
 ### 3. Применить миграции
 
@@ -64,6 +71,12 @@ goose -dir migrations postgres "postgres://postgres:postgres@localhost:5432/job_
 ```
 
 Откат: `goose -dir migrations postgres "<DSN>" down`.
+
+Миграция `00002_users.sql` создаёт таблицу `users` и добавляет в `applications`
+обязательную колонку `user_id` (внешний ключ на `users.id`, `ON DELETE CASCADE`,
+индекс по `user_id`). Если в таблице `applications` уже есть строки, миграция
+упадёт на `NOT NULL` без значения по умолчанию — на чистой базе проблемы нет;
+для существующих данных нужно вручную проставить владельца или очистить таблицу.
 
 Не применяйте файл миграции через `psql`: в goose-файле есть секция
 `-- +goose Down`, и `psql` выполнит её тоже, удалив таблицу.
@@ -83,22 +96,46 @@ go run ./cmd/api
 ```bash
 go build ./...
 go vet ./...
+go test -race ./...
 ```
 
 ## Эндпоинты
 
+Публичные:
+
+| Метод  | Путь            | Успех | Ошибки    |
+|--------|-----------------|-------|-----------|
+| `POST` | `/auth/register`| 201   | 400, 409  |
+| `POST` | `/auth/login`   | 200   | 400, 401  |
+
+Требуют `Authorization: Bearer <token>`:
+
 | Метод    | Путь                 | Успех | Ошибки              |
 |----------|----------------------|-------|---------------------|
-| `POST`   | `/applications`      | 201   | 400                 |
-| `GET`    | `/applications`      | 200   | 500                 |
-| `GET`    | `/applications/{id}` | 200   | 400, 404, 500       |
-| `PUT`    | `/applications/{id}` | 200   | 400, 404, 500       |
-| `DELETE` | `/applications/{id}` | 204   | 400, 404, 500       |
+| `POST`   | `/applications`      | 201   | 400, 401            |
+| `GET`    | `/applications`      | 200   | 401, 500            |
+| `GET`    | `/applications/{id}` | 200   | 400, 401, 404, 500  |
+| `PUT`    | `/applications/{id}` | 200   | 400, 401, 404, 500  |
+| `DELETE` | `/applications/{id}` | 204   | 400, 401, 404, 500  |
 
 Тело ошибки: `{"error": "..."}`. Список возвращается как
 `{"applications": [...], "total": N}`.
 
-Правила валидации:
+### Аутентификация
+
+- `POST /auth/register` принимает `{"email": "...", "password": "..."}`,
+  возвращает `201` с `{"id", "email", "created_at"}`. Пароль хранится как bcrypt-хеш
+  (`bcrypt.DefaultCost`). `email` приводится к нижнему регистру, минимальная длина
+  пароля — 6 символов. Повторная регистрация того же email — `409 Conflict`.
+- `POST /auth/login` принимает те же поля, возвращает `{"token": "..."}`.
+  Токен — JWT HS256 со сроком жизни 24 часа и claim `user_id`. Неверный email и
+  неверный пароль дают одинаковый ответ `401 Unauthorized: invalid email or password`.
+- Все маршруты `/applications*` закрыты `AuthMiddleware`: без заголовка
+  `Authorization: Bearer <token>` или с невалидным/просроченным токеном — `401`.
+- Отклики принадлежат владельцу. Список и выборка фильтруются по `user_id` из
+  токена; обращение к чужой записи возвращает `404 Not Found`.
+
+Правила валидации откликов:
 
 - `company` и `position` обязательны, обрезаются от пробелов по краям;
 - `status` — одно из значений выше (в `POST` по умолчанию `applied`);
@@ -110,10 +147,36 @@ go vet ./...
 
 ## Примеры
 
-Создать заявку:
+Регистрация:
+
+```bash
+curl -i -X POST http://localhost:8080/auth/register \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "email": "user@example.com",
+    "password": "secret-password"
+  }'
+```
+
+Вход и получение токена:
+
+```bash
+curl -X POST http://localhost:8080/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "email": "user@example.com",
+    "password": "secret-password"
+  }'
+# => {"token":"eyJhbGciOiJIUzI1NiIs..."}
+
+TOKEN='eyJhbGciOiJIUzI1NiIs...'
+```
+
+Создать заявку (токен передаётся в заголовке `Authorization: Bearer <token>`):
 
 ```bash
 curl -X POST http://localhost:8080/applications \
+  -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{
     "company": "Avito",
@@ -125,22 +188,25 @@ curl -X POST http://localhost:8080/applications \
   }'
 ```
 
-Получить список:
+Получить список своих заявок:
 
 ```bash
-curl http://localhost:8080/applications
+curl http://localhost:8080/applications \
+  -H "Authorization: Bearer $TOKEN"
 ```
 
 Получить одну заявку (подставьте `id` из ответа на создание):
 
 ```bash
-curl http://localhost:8080/applications/6f1c1f0e-0d3a-4a3c-9f0b-1f2e3d4c5b6a
+curl http://localhost:8080/applications/6f1c1f0e-0d3a-4a3c-9f0b-1f2e3d4c5b6a \
+  -H "Authorization: Bearer $TOKEN"
 ```
 
 Обновить заявку:
 
 ```bash
 curl -X PUT http://localhost:8080/applications/6f1c1f0e-0d3a-4a3c-9f0b-1f2e3d4c5b6a \
+  -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{
     "company": "Avito",
@@ -155,14 +221,16 @@ curl -X PUT http://localhost:8080/applications/6f1c1f0e-0d3a-4a3c-9f0b-1f2e3d4c5
 Удалить заявку:
 
 ```bash
-curl -i -X DELETE http://localhost:8080/applications/6f1c1f0e-0d3a-4a3c-9f0b-1f2e3d4c5b6a
+curl -i -X DELETE http://localhost:8080/applications/6f1c1f0e-0d3a-4a3c-9f0b-1f2e3d4c5b6a \
+  -H "Authorization: Bearer $TOKEN"
 ```
 
-## Что не входит в этап 1
+## Что не входит в текущий этап
 
-Аутентификация, пагинация списка, фильтры по статусу и компании, метрики,
-интеграционные тесты с реальной БД. Коллекция возвращается целиком, новые поля
-добавляются без изменения существующего контракта.
+Пагинация списка, фильтры по статусу и компании, refresh-токены и logout,
+смена/сброс пароля, метрики, интеграционные тесты с реальной БД.
 
-`internal/handler/http/smoke_test.go` проверяет роутинг, JSON-контракт и
-маппинг ошибок на подставном сервисе — запуск: `go test ./...`.
+`internal/handler/http/smoke_test.go` проверяет роутинг, JWT-middleware,
+JSON-контракт, изоляцию откликов и маппинг ошибок на подставных сервисах;
+`internal/service/auth_test.go` — bcrypt, конфликт email, одинаковые ошибки входа
+и валидацию токенов. Запуск: `go test -race ./...`.
