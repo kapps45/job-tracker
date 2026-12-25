@@ -12,14 +12,10 @@ import (
 	"github.com/kapps45/job-tracker/internal/domain"
 )
 
-// ApplicationRepository is the persistence contract for applications.
-// Implementations must return domain.ErrNotFound when a row is missing.
-type ApplicationRepository interface {
-	Create(ctx context.Context, in domain.CreateApplicationInput) (domain.Application, error)
-	List(ctx context.Context) ([]domain.Application, error)
-	GetByID(ctx context.Context, id uuid.UUID) (domain.Application, error)
-	Update(ctx context.Context, id uuid.UUID, in domain.UpdateApplicationInput) (domain.Application, error)
-	Delete(ctx context.Context, id uuid.UUID) error
+// ApplicationRepositoryPG implements the service.ApplicationRepository
+// contract on top of pgx.
+type ApplicationRepositoryPG struct {
+	pool *pgxpool.Pool
 }
 
 const applicationColumns = `id, company, position, vacancy_url, salary_min, salary_max, status, created_at, updated_at`
@@ -44,21 +40,16 @@ const (
 		UPDATE applications
 		SET company = $2,
 		    position = $3,
-		    vacancy_url = $4,
-		    salary_min = $5,
-		    salary_max = $6,
-		    status = $7,
+		    vacancy_url = COALESCE($4, vacancy_url),
+		    salary_min = COALESCE($5, salary_min),
+		    salary_max = COALESCE($6, salary_max),
+		    status = COALESCE($7, status),
 		    updated_at = now()
 		WHERE id = $1
 		RETURNING ` + applicationColumns
 
 	queryDeleteApplication = `DELETE FROM applications WHERE id = $1`
 )
-
-// ApplicationRepositoryPG implements ApplicationRepository on top of pgx.
-type ApplicationRepositoryPG struct {
-	pool *pgxpool.Pool
-}
 
 // NewApplicationRepository returns a repository backed by the given pool.
 func NewApplicationRepository(pool *pgxpool.Pool) *ApplicationRepositoryPG {
@@ -108,11 +99,9 @@ func (r *ApplicationRepositoryPG) GetByID(ctx context.Context, id uuid.UUID) (do
 }
 
 // Update replaces the mutable fields of an application and returns the stored row.
+// Nil optional fields and a nil status are carried over by COALESCE, so the
+// whole update is a single atomic statement.
 func (r *ApplicationRepositoryPG) Update(ctx context.Context, id uuid.UUID, in domain.UpdateApplicationInput) (domain.Application, error) {
-	if in.Status == nil {
-		return domain.Application{}, fmt.Errorf("update application: %w: status is required", domain.ErrValidation)
-	}
-
 	row := r.pool.QueryRow(ctx, queryUpdateApplication,
 		id,
 		in.Company,
@@ -120,7 +109,7 @@ func (r *ApplicationRepositoryPG) Update(ctx context.Context, id uuid.UUID, in d
 		in.VacancyURL,
 		in.SalaryMin,
 		in.SalaryMax,
-		string(*in.Status),
+		statusValue(in.Status),
 	)
 	return scanApplication(row, "update application")
 }
@@ -135,6 +124,16 @@ func (r *ApplicationRepositoryPG) Delete(ctx context.Context, id uuid.UUID) erro
 		return domain.ErrNotFound
 	}
 	return nil
+}
+
+// statusValue converts an optional service-validated status to a nullable SQL
+// argument; nil means "keep the current status" (COALESCE in the query).
+func statusValue(status *domain.Status) *string {
+	if status == nil {
+		return nil
+	}
+	s := string(*status)
+	return &s
 }
 
 func scanApplication(row pgx.Row, op string) (domain.Application, error) {

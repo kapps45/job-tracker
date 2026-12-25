@@ -1,6 +1,7 @@
 package httphandler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -126,6 +127,8 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 
 	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+
 	if err := decoder.Decode(dst); err != nil {
 		var tooLarge *http.MaxBytesError
 		switch {
@@ -138,13 +141,30 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 		}
 	}
 
+	// Reject anything after the first JSON value: a second object, a stray
+	// token or trailing garbage must not be silently ignored.
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return errors.New("body must contain a single JSON object")
+		}
+		return fmt.Errorf("unexpected trailing data: %w", err)
+	}
+
 	return nil
+}
+
+// isContextError reports whether err stems from cancellation or timeout of the
+// request context, which is a client-side condition rather than a server bug.
+func isContextError(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 // httpStatusForError maps domain errors to HTTP status codes and client-facing
 // messages. Unknown errors are reported as 500 without leaking internals.
 func httpStatusForError(err error) (int, string) {
 	switch {
+	case isContextError(err):
+		return http.StatusRequestTimeout, "request canceled or timed out"
 	case errors.Is(err, domain.ErrNotFound):
 		return http.StatusNotFound, "application not found"
 	case errors.Is(err, domain.ErrValidation):

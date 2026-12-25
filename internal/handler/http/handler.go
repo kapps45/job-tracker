@@ -114,7 +114,10 @@ func (h *applicationHandler) delete(w http.ResponseWriter, r *http.Request) {
 
 func (h *applicationHandler) writeServiceError(w http.ResponseWriter, err error) {
 	status, message := httpStatusForError(err)
-	if status == http.StatusInternalServerError {
+	switch {
+	case isContextError(err):
+		h.logger.Warn("request canceled or timed out", "error", err)
+	case status == http.StatusInternalServerError:
 		h.logger.Error("request failed", "error", err)
 	}
 	writeError(w, status, message)

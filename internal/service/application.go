@@ -9,7 +9,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/kapps45/job-tracker/internal/domain"
-	"github.com/kapps45/job-tracker/internal/repository/postgres"
 )
 
 // ApplicationService holds the business rules of the tracker.
@@ -21,12 +20,24 @@ type ApplicationService interface {
 	Delete(ctx context.Context, id uuid.UUID) error
 }
 
+// ApplicationRepository is the persistence contract the service depends on.
+// Implementations must return domain.ErrNotFound when a row is missing.
+// It lives in the service layer so that the dependency points inwards:
+// the infrastructure package (postgres) adapts to this contract, not vice versa.
+type ApplicationRepository interface {
+	Create(ctx context.Context, in domain.CreateApplicationInput) (domain.Application, error)
+	List(ctx context.Context) ([]domain.Application, error)
+	GetByID(ctx context.Context, id uuid.UUID) (domain.Application, error)
+	Update(ctx context.Context, id uuid.UUID, in domain.UpdateApplicationInput) (domain.Application, error)
+	Delete(ctx context.Context, id uuid.UUID) error
+}
+
 type applicationService struct {
-	repo postgres.ApplicationRepository
+	repo ApplicationRepository
 }
 
 // NewApplicationService builds a service on top of the given repository.
-func NewApplicationService(repo postgres.ApplicationRepository) ApplicationService {
+func NewApplicationService(repo ApplicationRepository) ApplicationService {
 	return &applicationService{repo: repo}
 }
 
@@ -59,17 +70,9 @@ func (s *applicationService) Update(ctx context.Context, id uuid.UUID, in domain
 		return domain.Application{}, err
 	}
 
-	// A missing status must not reset the pipeline stage, so the current one is
-	// carried over. This also guarantees a 404 before any write attempt.
-	current, err := s.repo.GetByID(ctx, id)
-	if err != nil {
-		return domain.Application{}, err
-	}
-	if normalized.Status == nil {
-		status := current.Status
-		normalized.Status = &status
-	}
-
+	// A nil status (or any nil optional field) is carried over by the
+	// repository via COALESCE, so the whole update is a single atomic
+	// statement: no read-modify-write window and no lost concurrent updates.
 	return s.repo.Update(ctx, id, normalized)
 }
 
