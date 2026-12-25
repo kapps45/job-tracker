@@ -7,6 +7,7 @@ import (
 	"net/mail"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
@@ -17,7 +18,7 @@ import (
 
 const (
 	tokenTTL           = 24 * time.Hour
-	minPasswordLength  = 6
+	minPasswordLength  = 8
 	bcryptHashCost     = bcrypt.DefaultCost
 	unauthorizedReason = "invalid email or password"
 )
@@ -48,13 +49,9 @@ func NewAuthService(users UserRepository, tokens *TokenManager) AuthService {
 }
 
 func (s *authService) Register(ctx context.Context, in domain.RegisterInput) (domain.User, error) {
-	email, err := normalizeEmail(in.Email)
+	email, err := validateCredentials(in.Email, in.Password)
 	if err != nil {
 		return domain.User{}, err
-	}
-	if len(in.Password) < minPasswordLength {
-		return domain.User{}, fmt.Errorf("%w: password must be at least %d characters",
-			domain.ErrValidation, minPasswordLength)
 	}
 
 	hash, err := bcrypt.GenerateFromPassword([]byte(in.Password), bcryptHashCost)
@@ -72,9 +69,9 @@ func (s *authService) Register(ctx context.Context, in domain.RegisterInput) (do
 }
 
 func (s *authService) Login(ctx context.Context, in domain.LoginInput) (string, error) {
-	email, err := normalizeEmail(in.Email)
+	email, err := validateCredentials(in.Email, in.Password)
 	if err != nil {
-		return "", invalidCredentialsError()
+		return "", err
 	}
 
 	user, err := s.users.GetByEmail(ctx, email)
@@ -96,16 +93,31 @@ func invalidCredentialsError() error {
 	return fmt.Errorf("%w: %s", domain.ErrUnauthorized, unauthorizedReason)
 }
 
-func normalizeEmail(raw string) (string, error) {
-	email := strings.ToLower(strings.TrimSpace(raw))
-	if email == "" {
-		return "", fmt.Errorf("%w: email is required", domain.ErrValidation)
+// validateCredentials validates email and password together and reports all
+// field violations at once.
+func validateCredentials(rawEmail, password string) (string, error) {
+	fields := make(map[string]string)
+
+	email := strings.ToLower(strings.TrimSpace(rawEmail))
+	switch {
+	case email == "":
+		fields["email"] = "is required"
+	case !isValidEmail(email):
+		fields["email"] = "must be a valid email address"
 	}
-	addr, err := mail.ParseAddress(email)
-	if err != nil || addr.Address != email {
-		return "", fmt.Errorf("%w: email is invalid", domain.ErrValidation)
+	if utf8.RuneCountInString(password) < minPasswordLength {
+		fields["password"] = fmt.Sprintf("must be at least %d characters", minPasswordLength)
+	}
+
+	if len(fields) > 0 {
+		return "", &domain.ValidationError{Fields: fields}
 	}
 	return email, nil
+}
+
+func isValidEmail(email string) bool {
+	addr, err := mail.ParseAddress(email)
+	return err == nil && addr.Address == email
 }
 
 // TokenManager issues and validates HS256 JWT tokens with the user id in the

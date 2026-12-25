@@ -42,27 +42,41 @@ func (f *fakeService) Create(_ context.Context, userID uuid.UUID, in domain.Crea
 	if err := f.getFail(); err != nil {
 		return domain.Application{}, err
 	}
-	if strings.TrimSpace(in.Company) == "" || strings.TrimSpace(in.Position) == "" {
-		return domain.Application{}, domain.ErrValidation
+	fields := map[string]string{}
+	if strings.TrimSpace(in.Company) == "" {
+		fields["company"] = "is required"
+	}
+	if strings.TrimSpace(in.Position) == "" {
+		fields["position"] = "is required"
+	}
+	if len(fields) > 0 {
+		return domain.Application{}, &domain.ValidationError{Fields: fields}
 	}
 
+	status := in.Status
+	if status == "" {
+		status = domain.StatusApplied
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	app := domain.Application{ID: uuid.New(), UserID: userID, Company: in.Company, Position: in.Position, Status: domain.StatusApplied}
+	app := domain.Application{ID: uuid.New(), UserID: userID, Company: in.Company, Position: in.Position, Status: status}
 	f.apps[app.ID] = app
 	return app, nil
 }
 
-func (f *fakeService) List(_ context.Context, userID uuid.UUID) ([]domain.Application, error) {
+func (f *fakeService) List(_ context.Context, userID uuid.UUID, status *domain.Status) ([]domain.Application, error) {
 	if err := f.getFail(); err != nil {
 		return nil, err
+	}
+	if status != nil && !status.Valid() {
+		return nil, &domain.ValidationError{Fields: map[string]string{"status": "must be one of: applied, screening, technical, final, offer, rejected"}}
 	}
 
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 	out := make([]domain.Application, 0, len(f.apps))
 	for _, a := range f.apps {
-		if a.UserID == userID {
+		if a.UserID == userID && (status == nil || a.Status == *status) {
 			out = append(out, a)
 		}
 	}
@@ -139,6 +153,9 @@ func newFakeAuthService() *fakeAuthService {
 }
 
 func (f *fakeAuthService) Register(_ context.Context, in domain.RegisterInput) (domain.User, error) {
+	if err := validateFakeCredentials(in.Email, in.Password); err != nil {
+		return domain.User{}, err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if _, exists := f.users[in.Email]; exists {
@@ -150,6 +167,9 @@ func (f *fakeAuthService) Register(_ context.Context, in domain.RegisterInput) (
 }
 
 func (f *fakeAuthService) Login(_ context.Context, in domain.LoginInput) (string, error) {
+	if err := validateFakeCredentials(in.Email, in.Password); err != nil {
+		return "", err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	user, exists := f.users[in.Email]
@@ -157,6 +177,22 @@ func (f *fakeAuthService) Login(_ context.Context, in domain.LoginInput) (string
 		return "", domain.ErrUnauthorized
 	}
 	return f.token + ":" + user.ID.String(), nil
+}
+
+func validateFakeCredentials(email, password string) error {
+	fields := map[string]string{}
+	if strings.TrimSpace(email) == "" {
+		fields["email"] = "is required"
+	} else if !strings.Contains(email, "@") {
+		fields["email"] = "must be a valid email address"
+	}
+	if len(password) < 8 {
+		fields["password"] = "must be at least 8 characters"
+	}
+	if len(fields) > 0 {
+		return &domain.ValidationError{Fields: fields}
+	}
+	return nil
 }
 
 func newTestRouter(svc *fakeService, auth service.AuthService) (http.Handler, *service.TokenManager) {
@@ -187,11 +223,21 @@ func TestRoutes(t *testing.T) {
 	if rec := do(http.MethodPost, "/applications", `{"company":"Acme","position":"Go Dev"}`); rec.Code != http.StatusCreated {
 		t.Fatalf("create: got %d body %s", rec.Code, rec.Body)
 	}
-	if rec := do(http.MethodPost, "/applications", `{"company":"Acme"}`); rec.Code != http.StatusBadRequest {
-		t.Fatalf("validation: got %d", rec.Code)
+	if rec := do(http.MethodPost, "/applications", `{"company":"Acme"}`); rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("validation: got %d body %s", rec.Code, rec.Body)
+	} else {
+		errResp := decodeErrorResponse(t, rec)
+		if errResp.Error.Code != "VALIDATION_ERROR" {
+			t.Fatalf("validation code = %q", errResp.Error.Code)
+		}
+		if errResp.Error.Fields["position"] == "" {
+			t.Fatalf("validation missing position field: %s", rec.Body)
+		}
 	}
 	if rec := do(http.MethodPost, "/applications", `{`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("bad json: got %d", rec.Code)
+	} else if errResp := decodeErrorResponse(t, rec); errResp.Error.Code != "BAD_REQUEST" {
+		t.Fatalf("bad json code = %q", errResp.Error.Code)
 	}
 	if rec := do(http.MethodPost, "/applications", `{"company":"Acme","position":"Go Dev","unknown":1}`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("unknown field: got %d", rec.Code)
@@ -320,8 +366,20 @@ func TestAuthEndpoints(t *testing.T) {
 		t.Fatalf("login response has no token: %s", rec.Body)
 	}
 
+	rec = doRequest(t, router, "", http.MethodPost, "/auth/register",
+		`{"email":"not-an-email","password":"short"}`)
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("invalid register: got %d body %s", rec.Code, rec.Body)
+	}
+	errResp := decodeErrorResponse(t, rec)
+	if errResp.Error.Code != "VALIDATION_ERROR" ||
+		errResp.Error.Fields["email"] == "" ||
+		errResp.Error.Fields["password"] == "" {
+		t.Fatalf("invalid register error: %s", rec.Body)
+	}
+
 	rec = doRequest(t, router, "", http.MethodPost, "/auth/login",
-		`{"email":"user@example.com","password":"wrong"}`)
+		`{"email":"user@example.com","password":"wrong-password"}`)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("wrong password: got %d body %s", rec.Code, rec.Body)
 	}
@@ -359,6 +417,63 @@ func TestContextCanceled(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestListFilterByStatus(t *testing.T) {
+	userID := uuid.New()
+	svc := &fakeService{apps: map[uuid.UUID]domain.Application{}}
+	router, tokens := newTestRouter(svc, newFakeAuthService())
+	authHeader := bearerToken(t, tokens, userID)
+
+	if rec := doRequest(t, router, authHeader, http.MethodPost, "/applications",
+		`{"company":"Acme","position":"Go Dev","status":"applied"}`); rec.Code != http.StatusCreated {
+		t.Fatalf("create applied: got %d body %s", rec.Code, rec.Body)
+	}
+	if rec := doRequest(t, router, authHeader, http.MethodPost, "/applications",
+		`{"company":"Beta","position":"Backend","status":"technical"}`); rec.Code != http.StatusCreated {
+		t.Fatalf("create technical: got %d body %s", rec.Code, rec.Body)
+	}
+
+	rec := doRequest(t, router, authHeader, http.MethodGet, "/applications?status=technical", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("filtered list: got %d body %s", rec.Code, rec.Body)
+	}
+	var list listResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	if list.Total != 1 || len(list.Applications) != 1 || list.Applications[0].Company != "Beta" {
+		t.Fatalf("filtered list = %+v", list)
+	}
+
+	rec = doRequest(t, router, authHeader, http.MethodGet, "/applications", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unfiltered list: got %d body %s", rec.Code, rec.Body)
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	if list.Total != 2 {
+		t.Fatalf("unfiltered total = %d", list.Total)
+	}
+
+	rec = doRequest(t, router, authHeader, http.MethodGet, "/applications?status=bogus", "")
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("unknown status filter: got %d body %s", rec.Code, rec.Body)
+	}
+	errResp := decodeErrorResponse(t, rec)
+	if errResp.Error.Code != "VALIDATION_ERROR" || errResp.Error.Fields["status"] == "" {
+		t.Fatalf("unknown status error: %s", rec.Body)
+	}
+}
+
+func decodeErrorResponse(t *testing.T, rec *httptest.ResponseRecorder) errorResponse {
+	t.Helper()
+	var resp errorResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode error response: %v (body %s)", err, rec.Body)
+	}
+	return resp
 }
 
 func doRequest(t *testing.T, router http.Handler, authHeader, method, path, body string) *httptest.ResponseRecorder {

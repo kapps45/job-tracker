@@ -3,6 +3,7 @@ package httphandler
 import (
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -40,13 +41,13 @@ type applicationHandler struct {
 func (h *applicationHandler) create(w http.ResponseWriter, r *http.Request) {
 	userID, ok := userIDFromContext(r.Context())
 	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized")
+		writeStatusError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 
 	var req createRequest
 	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+		writeStatusError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
 		return
 	}
 
@@ -62,11 +63,21 @@ func (h *applicationHandler) create(w http.ResponseWriter, r *http.Request) {
 func (h *applicationHandler) list(w http.ResponseWriter, r *http.Request) {
 	userID, ok := userIDFromContext(r.Context())
 	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized")
+		writeStatusError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 
-	apps, err := h.svc.List(r.Context(), userID)
+	var status *domain.Status
+	if values, present := r.URL.Query()["status"]; present {
+		value := ""
+		if len(values) > 0 {
+			value = values[0]
+		}
+		s := domain.Status(strings.TrimSpace(value))
+		status = &s
+	}
+
+	apps, err := h.svc.List(r.Context(), userID, status)
 	if err != nil {
 		h.writeServiceError(w, err)
 		return
@@ -83,13 +94,13 @@ func (h *applicationHandler) list(w http.ResponseWriter, r *http.Request) {
 func (h *applicationHandler) get(w http.ResponseWriter, r *http.Request) {
 	userID, ok := userIDFromContext(r.Context())
 	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized")
+		writeStatusError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 
 	id, err := parseID(r)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeStatusError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -105,19 +116,19 @@ func (h *applicationHandler) get(w http.ResponseWriter, r *http.Request) {
 func (h *applicationHandler) update(w http.ResponseWriter, r *http.Request) {
 	userID, ok := userIDFromContext(r.Context())
 	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized")
+		writeStatusError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 
 	id, err := parseID(r)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeStatusError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
 	var req updateRequest
 	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+		writeStatusError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
 		return
 	}
 
@@ -133,13 +144,13 @@ func (h *applicationHandler) update(w http.ResponseWriter, r *http.Request) {
 func (h *applicationHandler) delete(w http.ResponseWriter, r *http.Request) {
 	userID, ok := userIDFromContext(r.Context())
 	if !ok {
-		writeError(w, http.StatusUnauthorized, "unauthorized")
+		writeStatusError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 
 	id, err := parseID(r)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeStatusError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -152,14 +163,20 @@ func (h *applicationHandler) delete(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *applicationHandler) writeServiceError(w http.ResponseWriter, err error) {
-	status, message := httpStatusForError(err)
+	writeServiceError(w, h.logger, err)
+}
+
+// writeServiceError logs the error according to its severity and writes the
+// unified error response mapped from the domain error.
+func writeServiceError(w http.ResponseWriter, logger *slog.Logger, err error) {
+	mapped := mapDomainError(err)
 	switch {
 	case isContextError(err):
-		h.logger.Warn("request canceled or timed out", "error", err)
-	case status == http.StatusInternalServerError:
-		h.logger.Error("request failed", "error", err)
+		logger.Warn("request canceled or timed out", "error", err)
+	case mapped.status == http.StatusInternalServerError:
+		logger.Error("request failed", "error", err)
 	}
-	writeError(w, status, message)
+	writeAPIError(w, mapped)
 }
 
 func parseID(r *http.Request) (uuid.UUID, error) {
@@ -193,7 +210,7 @@ type loginResponse struct {
 func (h *authHandler) register(w http.ResponseWriter, r *http.Request) {
 	var req credentialsRequest
 	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+		writeStatusError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
 		return
 	}
 
@@ -216,7 +233,7 @@ func (h *authHandler) register(w http.ResponseWriter, r *http.Request) {
 func (h *authHandler) login(w http.ResponseWriter, r *http.Request) {
 	var req credentialsRequest
 	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+		writeStatusError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
 		return
 	}
 
@@ -233,12 +250,5 @@ func (h *authHandler) login(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *authHandler) writeAuthError(w http.ResponseWriter, err error) {
-	status, message := httpStatusForError(err)
-	switch {
-	case isContextError(err):
-		h.logger.Warn("request canceled or timed out", "error", err)
-	case status == http.StatusInternalServerError:
-		h.logger.Error("request failed", "error", err)
-	}
-	writeError(w, status, message)
+	writeServiceError(w, h.logger, err)
 }

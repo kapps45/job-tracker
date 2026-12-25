@@ -15,7 +15,7 @@ import (
 // is scoped to the owner user id.
 type ApplicationService interface {
 	Create(ctx context.Context, userID uuid.UUID, in domain.CreateApplicationInput) (domain.Application, error)
-	List(ctx context.Context, userID uuid.UUID) ([]domain.Application, error)
+	List(ctx context.Context, userID uuid.UUID, status *domain.Status) ([]domain.Application, error)
 	GetByID(ctx context.Context, userID, id uuid.UUID) (domain.Application, error)
 	Update(ctx context.Context, userID, id uuid.UUID, in domain.UpdateApplicationInput) (domain.Application, error)
 	Delete(ctx context.Context, userID, id uuid.UUID) error
@@ -28,7 +28,7 @@ type ApplicationService interface {
 // the infrastructure package (postgres) adapts to this contract, not vice versa.
 type ApplicationRepository interface {
 	Create(ctx context.Context, userID uuid.UUID, in domain.CreateApplicationInput) (domain.Application, error)
-	List(ctx context.Context, userID uuid.UUID) ([]domain.Application, error)
+	List(ctx context.Context, userID uuid.UUID, status *domain.Status) ([]domain.Application, error)
 	GetByID(ctx context.Context, userID, id uuid.UUID) (domain.Application, error)
 	Update(ctx context.Context, userID, id uuid.UUID, in domain.UpdateApplicationInput) (domain.Application, error)
 	Delete(ctx context.Context, userID, id uuid.UUID) error
@@ -54,11 +54,20 @@ func (s *applicationService) Create(ctx context.Context, userID uuid.UUID, in do
 	return s.repo.Create(ctx, userID, normalized)
 }
 
-func (s *applicationService) List(ctx context.Context, userID uuid.UUID) ([]domain.Application, error) {
+func (s *applicationService) List(ctx context.Context, userID uuid.UUID, status *domain.Status) ([]domain.Application, error) {
 	if err := validateID(userID); err != nil {
 		return nil, err
 	}
-	return s.repo.List(ctx, userID)
+	if status != nil {
+		normalized := domain.Status(strings.TrimSpace(string(*status)))
+		if !normalized.Valid() {
+			return nil, &domain.ValidationError{Fields: map[string]string{
+				"status": statusFieldMessage(),
+			}}
+		}
+		status = &normalized
+	}
+	return s.repo.List(ctx, userID, status)
 }
 
 func (s *applicationService) GetByID(ctx context.Context, userID, id uuid.UUID) (domain.Application, error) {
@@ -108,29 +117,30 @@ func validateID(id uuid.UUID) error {
 }
 
 func normalizeCreate(in domain.CreateApplicationInput) (domain.CreateApplicationInput, error) {
-	company, err := requiredField("company", in.Company)
-	if err != nil {
-		return domain.CreateApplicationInput{}, err
+	fields := make(map[string]string)
+
+	company := strings.TrimSpace(in.Company)
+	if company == "" {
+		fields["company"] = "is required"
 	}
-	position, err := requiredField("position", in.Position)
-	if err != nil {
-		return domain.CreateApplicationInput{}, err
+	position := strings.TrimSpace(in.Position)
+	if position == "" {
+		fields["position"] = "is required"
 	}
 
-	status := in.Status
+	status := domain.Status(strings.TrimSpace(string(in.Status)))
 	if status == "" {
 		status = domain.StatusApplied
 	}
 	if !status.Valid() {
-		return domain.CreateApplicationInput{}, invalidStatusError(status)
+		fields["status"] = statusFieldMessage()
 	}
 
-	vacancyURL, err := normalizeVacancyURL(in.VacancyURL)
-	if err != nil {
-		return domain.CreateApplicationInput{}, err
-	}
-	if err := validateSalaries(in.SalaryMin, in.SalaryMax); err != nil {
-		return domain.CreateApplicationInput{}, err
+	vacancyURL := normalizeVacancyURL(in.VacancyURL, fields)
+	validateSalaries(in.SalaryMin, in.SalaryMax, fields)
+
+	if len(fields) > 0 {
+		return domain.CreateApplicationInput{}, &domain.ValidationError{Fields: fields}
 	}
 
 	in.Company = company
@@ -141,13 +151,15 @@ func normalizeCreate(in domain.CreateApplicationInput) (domain.CreateApplication
 }
 
 func normalizeUpdate(in domain.UpdateApplicationInput) (domain.UpdateApplicationInput, error) {
-	company, err := requiredField("company", in.Company)
-	if err != nil {
-		return domain.UpdateApplicationInput{}, err
+	fields := make(map[string]string)
+
+	company := strings.TrimSpace(in.Company)
+	if company == "" {
+		fields["company"] = "is required"
 	}
-	position, err := requiredField("position", in.Position)
-	if err != nil {
-		return domain.UpdateApplicationInput{}, err
+	position := strings.TrimSpace(in.Position)
+	if position == "" {
+		fields["position"] = "is required"
 	}
 
 	if in.Status != nil {
@@ -155,18 +167,17 @@ func normalizeUpdate(in domain.UpdateApplicationInput) (domain.UpdateApplication
 		if status == "" {
 			in.Status = nil
 		} else if !status.Valid() {
-			return domain.UpdateApplicationInput{}, invalidStatusError(status)
+			fields["status"] = statusFieldMessage()
 		} else {
 			in.Status = &status
 		}
 	}
 
-	vacancyURL, err := normalizeVacancyURL(in.VacancyURL)
-	if err != nil {
-		return domain.UpdateApplicationInput{}, err
-	}
-	if err := validateSalaries(in.SalaryMin, in.SalaryMax); err != nil {
-		return domain.UpdateApplicationInput{}, err
+	vacancyURL := normalizeVacancyURL(in.VacancyURL, fields)
+	validateSalaries(in.SalaryMin, in.SalaryMax, fields)
+
+	if len(fields) > 0 {
+		return domain.UpdateApplicationInput{}, &domain.ValidationError{Fields: fields}
 	}
 
 	in.Company = company
@@ -175,53 +186,41 @@ func normalizeUpdate(in domain.UpdateApplicationInput) (domain.UpdateApplication
 	return in, nil
 }
 
-func requiredField(name, value string) (string, error) {
-	trimmed := strings.TrimSpace(value)
-	if trimmed == "" {
-		return "", fmt.Errorf("%w: %s is required", domain.ErrValidation, name)
-	}
-	return trimmed, nil
-}
-
-func invalidStatusError(status domain.Status) error {
+func statusFieldMessage() string {
 	allowed := make([]string, 0, len(domain.Statuses()))
 	for _, s := range domain.Statuses() {
 		allowed = append(allowed, s.String())
 	}
-	return fmt.Errorf("%w: status %q is not supported, allowed values: %s",
-		domain.ErrValidation, status, strings.Join(allowed, ", "))
+	return "must be one of: " + strings.Join(allowed, ", ")
 }
 
-func normalizeVacancyURL(raw *string) (*string, error) {
+func normalizeVacancyURL(raw *string, fields map[string]string) *string {
 	if raw == nil {
-		return nil, nil
+		return nil
 	}
 
 	trimmed := strings.TrimSpace(*raw)
 	if trimmed == "" {
-		return nil, nil
+		return nil
 	}
 
 	parsed, err := url.Parse(trimmed)
-	if err != nil {
-		return nil, fmt.Errorf("%w: vacancy_url is not a valid URL", domain.ErrValidation)
-	}
-	if (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return nil, fmt.Errorf("%w: vacancy_url must be an absolute http(s) URL", domain.ErrValidation)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		fields["vacancy_url"] = "must be an absolute http(s) URL"
+		return nil
 	}
 
-	return &trimmed, nil
+	return &trimmed
 }
 
-func validateSalaries(min, max *int) error {
+func validateSalaries(min, max *int, fields map[string]string) {
 	if min != nil && *min < 0 {
-		return fmt.Errorf("%w: salary_min must not be negative", domain.ErrValidation)
+		fields["salary_min"] = "must not be negative"
 	}
 	if max != nil && *max < 0 {
-		return fmt.Errorf("%w: salary_max must not be negative", domain.ErrValidation)
+		fields["salary_max"] = "must not be negative"
 	}
 	if min != nil && max != nil && *min > *max {
-		return fmt.Errorf("%w: salary_min must not be greater than salary_max", domain.ErrValidation)
+		fields["salary_max"] = "must be greater than or equal to salary_min"
 	}
-	return nil
 }

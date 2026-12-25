@@ -30,7 +30,7 @@ const (
 	queryListApplications = `
 		SELECT ` + applicationColumns + `
 		FROM applications
-		WHERE user_id = $1
+		WHERE user_id = $1 AND ($2::text IS NULL OR status = $2)
 		ORDER BY created_at DESC, id`
 
 	queryGetApplication = `
@@ -72,9 +72,10 @@ func (r *ApplicationRepositoryPG) Create(ctx context.Context, userID uuid.UUID, 
 	return scanApplication(row, "insert application")
 }
 
-// List returns all applications of userID, newest first.
-func (r *ApplicationRepositoryPG) List(ctx context.Context, userID uuid.UUID) ([]domain.Application, error) {
-	rows, err := r.pool.Query(ctx, queryListApplications, userID)
+// List returns applications of userID, newest first. A non-nil status filters
+// the result by pipeline stage.
+func (r *ApplicationRepositoryPG) List(ctx context.Context, userID uuid.UUID, status *domain.Status) ([]domain.Application, error) {
+	rows, err := r.pool.Query(ctx, queryListApplications, userID, statusValue(status))
 	if err != nil {
 		return nil, fmt.Errorf("list applications: %w", err)
 	}

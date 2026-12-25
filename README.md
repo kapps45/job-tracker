@@ -103,33 +103,63 @@ go test -race ./...
 
 Публичные:
 
-| Метод  | Путь            | Успех | Ошибки    |
-|--------|-----------------|-------|-----------|
-| `POST` | `/auth/register`| 201   | 400, 409  |
-| `POST` | `/auth/login`   | 200   | 400, 401  |
+| Метод  | Путь            | Успех | Ошибки         |
+|--------|-----------------|-------|----------------|
+| `POST` | `/auth/register`| 201   | 400, 409, 422  |
+| `POST` | `/auth/login`   | 200   | 400, 401, 422  |
 
 Требуют `Authorization: Bearer <token>`:
 
-| Метод    | Путь                 | Успех | Ошибки              |
-|----------|----------------------|-------|---------------------|
-| `POST`   | `/applications`      | 201   | 400, 401            |
-| `GET`    | `/applications`      | 200   | 401, 500            |
-| `GET`    | `/applications/{id}` | 200   | 400, 401, 404, 500  |
-| `PUT`    | `/applications/{id}` | 200   | 400, 401, 404, 500  |
-| `DELETE` | `/applications/{id}` | 204   | 400, 401, 404, 500  |
+| Метод    | Путь                 | Успех | Ошибки                   |
+|----------|----------------------|-------|--------------------------|
+| `POST`   | `/applications`      | 201   | 400, 401, 422, 500       |
+| `GET`    | `/applications`      | 200   | 401, 422, 500            |
+| `GET`    | `/applications/{id}` | 200   | 400, 401, 404, 500       |
+| `PUT`    | `/applications/{id}` | 200   | 400, 401, 404, 422, 500  |
+| `DELETE` | `/applications/{id}` | 204   | 400, 401, 404, 500       |
 
-Тело ошибки: `{"error": "..."}`. Список возвращается как
-`{"applications": [...], "total": N}`.
+Список возвращается как `{"applications": [...], "total": N}`.
+
+### Формат ошибок
+
+Все ошибки API возвращаются в едином JSON-формате:
+
+```json
+{
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "validation failed",
+    "fields": {
+      "company": "is required",
+      "position": "is required"
+    }
+  }
+}
+```
+
+`fields` присутствует только в ошибках валидации полей (422). Коды ошибок:
+
+| HTTP | `code`            | Когда                                                 |
+|------|-------------------|-------------------------------------------------------|
+| 400  | `BAD_REQUEST`     | невалидный JSON, неизвестные поля, некорректный id   |
+| 401  | `UNAUTHORIZED`    | нет/невалидный токен, неверные email или пароль       |
+| 404  | `NOT_FOUND`       | отклик не найден или принадлежит другому пользователю |
+| 408  | `REQUEST_TIMEOUT` | запрос отменён или истёк по таймауту                  |
+| 409  | `CONFLICT`        | email уже зарегистрирован                             |
+| 422  | `VALIDATION_ERROR`| нарушены правила валидации данных                     |
+| 500  | `INTERNAL_ERROR`  | внутренняя ошибка сервера                             |
 
 ### Аутентификация
 
 - `POST /auth/register` принимает `{"email": "...", "password": "..."}`,
   возвращает `201` с `{"id", "email", "created_at"}`. Пароль хранится как bcrypt-хеш
   (`bcrypt.DefaultCost`). `email` приводится к нижнему регистру, минимальная длина
-  пароля — 6 символов. Повторная регистрация того же email — `409 Conflict`.
+  пароля — 8 символов. Повторная регистрация того же email — `409 Conflict`.
 - `POST /auth/login` принимает те же поля, возвращает `{"token": "..."}`.
   Токен — JWT HS256 со сроком жизни 24 часа и claim `user_id`. Неверный email и
   неверный пароль дают одинаковый ответ `401 Unauthorized: invalid email or password`.
+- Для регистрации и входа проверяются формат `email` и длина пароля (не менее 8
+  символов); при нарушении возвращается `422` с ошибками в `fields`.
 - Все маршруты `/applications*` закрыты `AuthMiddleware`: без заголовка
   `Authorization: Bearer <token>` или с невалидным/просроченным токеном — `401`.
 - Отклики принадлежат владельцу. Список и выборка фильтруются по `user_id` из
@@ -142,8 +172,18 @@ go test -race ./...
 - `salary_min`/`salary_max` — неотрицательные, `salary_min <= salary_max`;
 - `vacancy_url` — абсолютный http(s)-адрес или `null`.
 
+При нарушении правил проверяются все поля сразу, ошибки собираются в map
+`fields`, ответ — `422 Unprocessable Entity`. Невалидный синтаксис JSON и
+неизвестные поля — `400 Bad Request`.
+
 `PUT` заменяет все изменяемые поля. Если `status` не передан, текущий статус
 сохраняется.
+
+### Фильтрация
+
+`GET /applications?status=technical` возвращает только отклики текущего
+пользователя с указанным статусом. Без параметра `status` возвращаются все
+отклики. Неизвестный статус в query — `422` с ошибкой в поле `status`.
 
 ## Примеры
 
@@ -195,6 +235,53 @@ curl http://localhost:8080/applications \
   -H "Authorization: Bearer $TOKEN"
 ```
 
+Отфильтровать по статусу:
+
+```bash
+curl 'http://localhost:8080/applications?status=technical' \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+Пример ответа с ошибкой валидации (`422`):
+
+```json
+{
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "validation failed",
+    "fields": {
+      "vacancy_url": "must be an absolute http(s) URL",
+      "salary_max": "must be greater than or equal to salary_min"
+    }
+  }
+}
+```
+
+Пример ошибки с неизвестным статусом в фильтре (`422`):
+
+```json
+{
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "validation failed",
+    "fields": {
+      "status": "must be one of: applied, screening, technical, final, offer, rejected"
+    }
+  }
+}
+```
+
+Пример ошибки без `fields` (`404`):
+
+```json
+{
+  "error": {
+    "code": "NOT_FOUND",
+    "message": "application not found"
+  }
+}
+```
+
 Получить одну заявку (подставьте `id` из ответа на создание):
 
 ```bash
@@ -227,10 +314,12 @@ curl -i -X DELETE http://localhost:8080/applications/6f1c1f0e-0d3a-4a3c-9f0b-1f2
 
 ## Что не входит в текущий этап
 
-Пагинация списка, фильтры по статусу и компании, refresh-токены и logout,
+Пагинация списка, фильтры по компании, refresh-токены и logout,
 смена/сброс пароля, метрики, интеграционные тесты с реальной БД.
 
 `internal/handler/http/smoke_test.go` проверяет роутинг, JWT-middleware,
-JSON-контракт, изоляцию откликов и маппинг ошибок на подставных сервисах;
-`internal/service/auth_test.go` — bcrypt, конфликт email, одинаковые ошибки входа
-и валидацию токенов. Запуск: `go test -race ./...`.
+JSON-контракт, единый формат ошибок, фильтрацию по статусу, изоляцию откликов
+и маппинг ошибок на подставных сервисах; `internal/service/auth_test.go` —
+bcrypt, конфликт email, одинаковые ошибки входа и валидацию токенов;
+`internal/service/application_test.go` — сбор ошибок валидации по всем полям
+и фильтрацию. Запуск: `go test -race ./...`.

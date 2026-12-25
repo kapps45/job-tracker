@@ -97,11 +97,32 @@ func TestRegisterValidation(t *testing.T) {
 		{name: "empty email", in: domain.RegisterInput{Email: "", Password: "password123"}},
 		{name: "invalid email", in: domain.RegisterInput{Email: "not-an-email", Password: "password123"}},
 		{name: "short password", in: domain.RegisterInput{Email: "user@example.com", Password: "123"}},
+		{name: "seven char password", in: domain.RegisterInput{Email: "user@example.com", Password: "1234567"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := svc.Register(context.Background(), tc.in)
 			if !errors.Is(err, domain.ErrValidation) {
 				t.Fatalf("expected ErrValidation, got %v", err)
+			}
+		})
+	}
+}
+
+func TestLoginValidation(t *testing.T) {
+	svc, _ := newTestAuthService(t)
+
+	for _, tc := range []struct {
+		name string
+		in   domain.LoginInput
+	}{
+		{name: "invalid email", in: domain.LoginInput{Email: "not-an-email", Password: "password123"}},
+		{name: "short password", in: domain.LoginInput{Email: "user@example.com", Password: "1234567"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := svc.Login(context.Background(), tc.in)
+			var validationErr *domain.ValidationError
+			if !errors.As(err, &validationErr) {
+				t.Fatalf("expected ValidationError, got %v", err)
 			}
 		})
 	}
