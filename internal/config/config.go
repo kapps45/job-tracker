@@ -5,24 +5,31 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 )
 
 // Config holds the runtime configuration of the API.
 type Config struct {
-	DBDSN    string
-	HTTPPort string
+	DBDSN     string
+	HTTPPort  string
+	JWTSecret string
 }
 
 // Load reads the configuration from the environment, falling back to
 // development defaults that match docker-compose.yml.
 func Load() (Config, error) {
 	cfg := Config{
-		DBDSN:    envOr("DB_DSN", "postgres://postgres:postgres@localhost:5432/job_tracker?sslmode=disable"),
-		HTTPPort: envOr("HTTP_PORT", "8080"),
+		DBDSN:     envOr("DB_DSN", "postgres://postgres:postgres@localhost:5432/job_tracker?sslmode=disable"),
+		HTTPPort:  envOr("HTTP_PORT", "8080"),
+		JWTSecret: os.Getenv("JWT_SECRET"),
 	}
 
 	if cfg.DBDSN == "" {
 		return Config{}, errors.New("DB_DSN must not be empty")
+	}
+
+	if strings.TrimSpace(cfg.JWTSecret) == "" {
+		return Config{}, errors.New("JWT_SECRET must not be empty")
 	}
 
 	port, err := strconv.Atoi(cfg.HTTPPort)

@@ -54,9 +54,12 @@ func run(logger *slog.Logger) error {
 		return fmt.Errorf("ping postgres: %w", err)
 	}
 
-	repo := postgres.NewApplicationRepository(pool)
-	svc := service.NewApplicationService(repo)
-	router := httphandler.NewRouter(svc, logger)
+	appRepo := postgres.NewApplicationRepository(pool)
+	userRepo := postgres.NewUserRepository(pool)
+	svc := service.NewApplicationService(appRepo)
+	tokens := service.NewTokenManager(cfg.JWTSecret)
+	authSvc := service.NewAuthService(userRepo, tokens)
+	router := httphandler.NewRouter(svc, authSvc, tokens, logger)
 
 	srv := &http.Server{
 		Addr:              cfg.Addr(),

@@ -170,6 +170,14 @@ func httpStatusForError(err error) (int, string) {
 	case errors.Is(err, domain.ErrValidation):
 		message := strings.TrimPrefix(err.Error(), domain.ErrValidation.Error()+": ")
 		return http.StatusBadRequest, message
+	case errors.Is(err, domain.ErrConflict):
+		return http.StatusConflict, "email is already registered"
+	case errors.Is(err, domain.ErrUnauthorized):
+		message := strings.TrimPrefix(err.Error(), domain.ErrUnauthorized.Error()+": ")
+		if message == err.Error() {
+			message = "unauthorized"
+		}
+		return http.StatusUnauthorized, message
 	default:
 		return http.StatusInternalServerError, "internal server error"
 	}

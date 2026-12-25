@@ -49,6 +49,7 @@ func Statuses() []Status {
 // Application is a single job application.
 type Application struct {
 	ID         uuid.UUID
+	UserID     uuid.UUID
 	Company    string
 	Position   string
 	VacancyURL *string
