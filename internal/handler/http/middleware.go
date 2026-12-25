@@ -32,19 +32,19 @@ func AuthMiddleware(tokens *service.TokenManager) func(http.Handler) http.Handle
 			header := r.Header.Get("Authorization")
 			parts := strings.SplitN(header, " ", 2)
 			if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
-				writeError(w, http.StatusUnauthorized, "missing or invalid authorization header")
+				writeStatusError(w, http.StatusUnauthorized, "missing or invalid authorization header")
 				return
 			}
 
 			token := strings.TrimSpace(parts[1])
 			if token == "" {
-				writeError(w, http.StatusUnauthorized, "missing or invalid authorization header")
+				writeStatusError(w, http.StatusUnauthorized, "missing or invalid authorization header")
 				return
 			}
 
 			userID, err := tokens.Parse(token)
 			if err != nil {
-				writeError(w, http.StatusUnauthorized, "invalid or expired token")
+				writeStatusError(w, http.StatusUnauthorized, "invalid or expired token")
 				return
 			}
 
@@ -118,7 +118,7 @@ func recoverPanics(logger *slog.Logger, next http.Handler) http.Handler {
 
 			// If the response is already committed this only logs a warning in
 			// net/http; the client keeps the partial response.
-			writeError(w, http.StatusInternalServerError, "internal server error")
+			writeStatusError(w, http.StatusInternalServerError, "internal server error")
 		}()
 
 		next.ServeHTTP(w, r)

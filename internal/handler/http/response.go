@@ -99,8 +99,35 @@ type listResponse struct {
 	Total        int                   `json:"total"`
 }
 
+// Error codes used in every API error response.
+const (
+	codeBadRequest     = "BAD_REQUEST"
+	codeUnauthorized   = "UNAUTHORIZED"
+	codeNotFound       = "NOT_FOUND"
+	codeRequestTimeout = "REQUEST_TIMEOUT"
+	codeConflict       = "CONFLICT"
+	codeValidation     = "VALIDATION_ERROR"
+	codeInternal       = "INTERNAL_ERROR"
+)
+
+// errorDetail is the unified error payload: {"error":{"code","message","fields"}}.
+// Fields is only present for field-level validation errors.
+type errorDetail struct {
+	Code    string            `json:"code"`
+	Message string            `json:"message"`
+	Fields  map[string]string `json:"fields,omitempty"`
+}
+
 type errorResponse struct {
-	Error string `json:"error"`
+	Error errorDetail `json:"error"`
+}
+
+// apiError is the internal representation of an API error before encoding.
+type apiError struct {
+	status  int
+	code    string
+	message string
+	fields  map[string]string
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
@@ -108,9 +135,11 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	if err != nil {
 		// Marshalling of internal structs can not fail; keep the client informed
 		// with a plain 500 if it ever does.
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(`{"error":"internal server error"}`))
+		writeAPIError(w, apiError{
+			status:  http.StatusInternalServerError,
+			code:    codeInternal,
+			message: "internal server error",
+		})
 		return
 	}
 
@@ -119,8 +148,47 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	_, _ = w.Write(body)
 }
 
-func writeError(w http.ResponseWriter, status int, message string) {
-	writeJSON(w, status, errorResponse{Error: message})
+func writeAPIError(w http.ResponseWriter, e apiError) {
+	writeJSON(w, e.status, errorResponse{Error: errorDetail{
+		Code:    e.code,
+		Message: e.message,
+		Fields:  e.fields,
+	}})
+}
+
+// writeStatusError writes an error for a known HTTP status, picking the code
+// from the centralized status-to-code mapping.
+func writeStatusError(w http.ResponseWriter, status int, message string) {
+	writeAPIError(w, apiError{
+		status:  status,
+		code:    errorCodeForStatus(status),
+		message: message,
+	})
+}
+
+// writeError maps a domain/service error to the unified error response.
+func writeError(w http.ResponseWriter, err error) {
+	writeAPIError(w, mapDomainError(err))
+}
+
+// errorCodeForStatus maps an HTTP status to its stable machine-readable code.
+func errorCodeForStatus(status int) string {
+	switch status {
+	case http.StatusBadRequest:
+		return codeBadRequest
+	case http.StatusUnauthorized:
+		return codeUnauthorized
+	case http.StatusNotFound:
+		return codeNotFound
+	case http.StatusRequestTimeout:
+		return codeRequestTimeout
+	case http.StatusConflict:
+		return codeConflict
+	case http.StatusUnprocessableEntity:
+		return codeValidation
+	default:
+		return codeInternal
+	}
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
@@ -159,26 +227,62 @@ func isContextError(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
-// httpStatusForError maps domain errors to HTTP status codes and client-facing
-// messages. Unknown errors are reported as 500 without leaking internals.
-func httpStatusForError(err error) (int, string) {
+// mapDomainError maps domain errors to HTTP status, code, message and optional
+// field errors. Unknown errors are reported as 500 without leaking internals.
+func mapDomainError(err error) apiError {
+	var validationErr *domain.ValidationError
+
 	switch {
 	case isContextError(err):
-		return http.StatusRequestTimeout, "request canceled or timed out"
+		return apiError{
+			status:  http.StatusRequestTimeout,
+			code:    codeRequestTimeout,
+			message: "request canceled or timed out",
+		}
+	case errors.As(err, &validationErr):
+		return apiError{
+			status:  http.StatusUnprocessableEntity,
+			code:    codeValidation,
+			message: "validation failed",
+			fields:  validationErr.Fields,
+		}
 	case errors.Is(err, domain.ErrNotFound):
-		return http.StatusNotFound, "application not found"
+		return apiError{
+			status:  http.StatusNotFound,
+			code:    codeNotFound,
+			message: "application not found",
+		}
 	case errors.Is(err, domain.ErrValidation):
 		message := strings.TrimPrefix(err.Error(), domain.ErrValidation.Error()+": ")
-		return http.StatusBadRequest, message
+		if message == err.Error() {
+			message = "validation failed"
+		}
+		return apiError{
+			status:  http.StatusUnprocessableEntity,
+			code:    codeValidation,
+			message: message,
+		}
 	case errors.Is(err, domain.ErrConflict):
-		return http.StatusConflict, "email is already registered"
+		return apiError{
+			status:  http.StatusConflict,
+			code:    codeConflict,
+			message: "email is already registered",
+		}
 	case errors.Is(err, domain.ErrUnauthorized):
 		message := strings.TrimPrefix(err.Error(), domain.ErrUnauthorized.Error()+": ")
 		if message == err.Error() {
 			message = "unauthorized"
 		}
-		return http.StatusUnauthorized, message
+		return apiError{
+			status:  http.StatusUnauthorized,
+			code:    codeUnauthorized,
+			message: message,
+		}
 	default:
-		return http.StatusInternalServerError, "internal server error"
+		return apiError{
+			status:  http.StatusInternalServerError,
+			code:    codeInternal,
+			message: "internal server error",
+		}
 	}
 }
