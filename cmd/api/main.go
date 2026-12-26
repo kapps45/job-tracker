@@ -55,11 +55,13 @@ func run(logger *slog.Logger) error {
 	}
 
 	appRepo := postgres.NewApplicationRepository(pool)
+	stageRepo := postgres.NewStageRepository(pool)
 	userRepo := postgres.NewUserRepository(pool)
 	svc := service.NewApplicationService(appRepo)
+	stageSvc := service.NewStageService(stageRepo)
 	tokens := service.NewTokenManager(cfg.JWTSecret)
 	authSvc := service.NewAuthService(userRepo, tokens)
-	router := httphandler.NewRouter(svc, authSvc, tokens, logger)
+	router := httphandler.NewRouter(svc, stageSvc, authSvc, tokens, logger)
 
 	srv := &http.Server{
 		Addr:              cfg.Addr(),

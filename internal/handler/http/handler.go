@@ -15,8 +15,9 @@ import (
 // NewRouter wires the HTTP routes together with the middleware chain.
 // Public auth routes are open; every /applications* route is wrapped with
 // AuthMiddleware.
-func NewRouter(svc service.ApplicationService, auth service.AuthService, tokens *service.TokenManager, logger *slog.Logger) http.Handler {
+func NewRouter(svc service.ApplicationService, stageSvc service.StageService, auth service.AuthService, tokens *service.TokenManager, logger *slog.Logger) http.Handler {
 	h := &applicationHandler{svc: svc, logger: logger}
+	s := &stageHandler{svc: stageSvc, logger: logger}
 	a := &authHandler{svc: auth, logger: logger}
 
 	mux := http.NewServeMux()
@@ -29,8 +30,57 @@ func NewRouter(svc service.ApplicationService, auth service.AuthService, tokens 
 	mux.Handle("GET /applications/{id}", requireAuth(http.HandlerFunc(h.get)))
 	mux.Handle("PUT /applications/{id}", requireAuth(http.HandlerFunc(h.update)))
 	mux.Handle("DELETE /applications/{id}", requireAuth(http.HandlerFunc(h.delete)))
+	mux.Handle("POST /applications/{id}/stages", requireAuth(http.HandlerFunc(s.create)))
+	mux.Handle("GET /applications/{id}/stages", requireAuth(http.HandlerFunc(s.list)))
 
-	return logRequests(logger, recoverPanics(logger, mux))
+	return logRequests(logger, recoverPanics(logger, jsonRouterErrors(mux)))
+}
+
+// jsonRouterErrors rewrites the plain-text 404 and 405 responses produced by
+// http.ServeMux itself into the unified JSON error format. Responses whose
+// handlers already chose JSON (Content-Type: application/json) are left as-is.
+func jsonRouterErrors(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(&routerErrorWriter{ResponseWriter: w}, r)
+	})
+}
+
+type routerErrorWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+	intercept   bool
+}
+
+func (w *routerErrorWriter) WriteHeader(status int) {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+
+	if status == http.StatusNotFound || status == http.StatusMethodNotAllowed {
+		if ct := w.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+			w.intercept = true
+			message := "not found"
+			if status == http.StatusMethodNotAllowed {
+				message = "method not allowed"
+			}
+			writeStatusError(w.ResponseWriter, status, message)
+			return
+		}
+	}
+
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *routerErrorWriter) Write(b []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.intercept {
+		// Swallow the mux's plain-text body after the JSON error was written.
+		return len(b), nil
+	}
+	return w.ResponseWriter.Write(b)
 }
 
 type applicationHandler struct {

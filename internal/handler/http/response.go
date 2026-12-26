@@ -101,13 +101,14 @@ type listResponse struct {
 
 // Error codes used in every API error response.
 const (
-	codeBadRequest     = "BAD_REQUEST"
-	codeUnauthorized   = "UNAUTHORIZED"
-	codeNotFound       = "NOT_FOUND"
-	codeRequestTimeout = "REQUEST_TIMEOUT"
-	codeConflict       = "CONFLICT"
-	codeValidation     = "VALIDATION_ERROR"
-	codeInternal       = "INTERNAL_ERROR"
+	codeBadRequest       = "BAD_REQUEST"
+	codeUnauthorized     = "UNAUTHORIZED"
+	codeNotFound         = "NOT_FOUND"
+	codeMethodNotAllowed = "METHOD_NOT_ALLOWED"
+	codeRequestTimeout   = "REQUEST_TIMEOUT"
+	codeConflict         = "CONFLICT"
+	codeValidation       = "VALIDATION_ERROR"
+	codeInternal         = "INTERNAL_ERROR"
 )
 
 // errorDetail is the unified error payload: {"error":{"code","message","fields"}}.
@@ -180,6 +181,8 @@ func errorCodeForStatus(status int) string {
 		return codeUnauthorized
 	case http.StatusNotFound:
 		return codeNotFound
+	case http.StatusMethodNotAllowed:
+		return codeMethodNotAllowed
 	case http.StatusRequestTimeout:
 		return codeRequestTimeout
 	case http.StatusConflict:

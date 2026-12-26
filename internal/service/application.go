@@ -21,6 +21,13 @@ type ApplicationService interface {
 	Delete(ctx context.Context, userID, id uuid.UUID) error
 }
 
+// ApplicationTx is the transactional port used to lock an application row,
+// validate the status transition and apply the update atomically.
+type ApplicationTx interface {
+	GetApplicationForUpdate(ctx context.Context, userID, id uuid.UUID) (domain.Application, error)
+	UpdateApplication(ctx context.Context, userID, id uuid.UUID, in domain.UpdateApplicationInput) (domain.Application, error)
+}
+
 // ApplicationRepository is the persistence contract the service depends on.
 // Implementations must return domain.ErrNotFound when a row is missing or
 // belongs to another user.
@@ -30,8 +37,9 @@ type ApplicationRepository interface {
 	Create(ctx context.Context, userID uuid.UUID, in domain.CreateApplicationInput) (domain.Application, error)
 	List(ctx context.Context, userID uuid.UUID, status *domain.Status) ([]domain.Application, error)
 	GetByID(ctx context.Context, userID, id uuid.UUID) (domain.Application, error)
-	Update(ctx context.Context, userID, id uuid.UUID, in domain.UpdateApplicationInput) (domain.Application, error)
 	Delete(ctx context.Context, userID, id uuid.UUID) error
+	// WithinTx runs fn inside a single transaction, rolling back on any error.
+	WithinTx(ctx context.Context, fn func(tx ApplicationTx) error) error
 }
 
 type applicationService struct {
@@ -93,10 +101,31 @@ func (s *applicationService) Update(ctx context.Context, userID, id uuid.UUID, i
 		return domain.Application{}, err
 	}
 
-	// A nil status (or any nil optional field) is carried over by the
-	// repository via COALESCE, so the whole update is a single atomic
-	// statement: no read-modify-write window and no lost concurrent updates.
-	return s.repo.Update(ctx, userID, id, normalized)
+	// The row is locked with SELECT ... FOR UPDATE inside a transaction, so the
+	// status transition check and the write can not race with a concurrent
+	// stage insert or another status update. A nil status keeps the current
+	// one and skips the transition check.
+	var updated domain.Application
+	err = s.repo.WithinTx(ctx, func(tx ApplicationTx) error {
+		current, err := tx.GetApplicationForUpdate(ctx, userID, id)
+		if err != nil {
+			return err
+		}
+
+		if normalized.Status != nil {
+			if err := ValidateStatusTransition(current.Status, *normalized.Status); err != nil {
+				return err
+			}
+		}
+
+		updated, err = tx.UpdateApplication(ctx, userID, id, normalized)
+		return err
+	})
+	if err != nil {
+		return domain.Application{}, err
+	}
+
+	return updated, nil
 }
 
 func (s *applicationService) Delete(ctx context.Context, userID, id uuid.UUID) error {

@@ -14,8 +14,8 @@ REST API для учёта откликов на вакансии: компан�
 cmd/api/                       точка входа: конфиг, slog, пул БД, graceful shutdown
 internal/config/               загрузка настроек из env
 internal/domain/               модели, DTO, статусы, доменные ошибки
-internal/repository/postgres/  реализации репозиториев на pgx (users, applications)
-internal/service/              ApplicationService, AuthService, TokenManager, интерфейсы репозиториев
+internal/repository/postgres/  реализации репозиториев на pgx (users, applications, stages)
+internal/service/              ApplicationService, StageService, AuthService, TokenManager, интерфейсы репозиториев
 internal/handler/http/         роутинг net/http, JWT-middleware, JSON, логи, recover
 migrations/                    SQL-миграции goose
 docker-compose.yml             PostgreSQL 16 для локальной разработки
@@ -117,8 +117,49 @@ go test -race ./...
 | `GET`    | `/applications/{id}` | 200   | 400, 401, 404, 500       |
 | `PUT`    | `/applications/{id}` | 200   | 400, 401, 404, 422, 500  |
 | `DELETE` | `/applications/{id}` | 204   | 400, 401, 404, 500       |
+| `POST`   | `/applications/{id}/stages` | 201 | 400, 401, 404, 422, 500 |
+| `GET`    | `/applications/{id}/stages` | 200 | 400, 401, 404, 500      |
 
 Список возвращается как `{"applications": [...], "total": N}`.
+
+### Этапы собеседований
+
+`POST /applications/{id}/stages` добавляет этап и в той же транзакции двигает
+статус отклика. Тело запроса:
+
+```json
+{
+  "stage_type": "screening",
+  "stage_date": "2026-01-02T15:04:05Z",
+  "result": "passed",
+  "notes": "короткий созвон с рекрутером"
+}
+```
+
+- `stage_type` — `screening`, `technical`, `final`, `offer`, `rejected`;
+- `stage_date` — обязательный timestamp в формате RFC3339;
+- `result`, `notes` — необязательные строки (пустые значения превращаются в `null`).
+
+Маппинг типа этапа в статус отклика: `screening → screening`,
+`technical → technical`, `final → final`, `offer → offer`,
+`rejected → rejected`.
+
+Правила переходов (проверяются в `service` внутри транзакции с
+`SELECT ... FOR UPDATE`):
+
+- статус двигается только вперёд: `applied (1) → screening (2) → technical (3) → final (4) → offer (5)`;
+- из `technical` нельзя вернуться в `screening` и нельзя повторно выставить `technical`;
+- `rejected` можно поставить из любого статуса, кроме `offer`;
+- из `offer` и `rejected` переходы запрещены.
+
+Нарушение правил перехода возвращает `422` в едином формате ошибок с полем
+`status`. Этап и статус пишутся атомарно: при любой ошибке транзакция
+откатывается.
+
+`GET /applications/{id}/stages` возвращает историю этапов отклика, отсортированную
+по `stage_date` по возрастанию, в виде `{"stages": [...], "total": N}`.
+Оба эндпоинта доступны только владельцу отклика; чужая или несуществующая
+заявка даёт `404 Not Found`.
 
 ### Формат ошибок
 
@@ -143,7 +184,8 @@ go test -race ./...
 |------|-------------------|-------------------------------------------------------|
 | 400  | `BAD_REQUEST`     | невалидный JSON, неизвестные поля, некорректный id   |
 | 401  | `UNAUTHORIZED`    | нет/невалидный токен, неверные email или пароль       |
-| 404  | `NOT_FOUND`       | отклик не найден или принадлежит другому пользователю |
+| 404  | `NOT_FOUND`       | отклик не найден, принадлежит другому пользователю или маршрут не существует |
+| 405  | `METHOD_NOT_ALLOWED` | метод не поддерживается для маршрута               |
 | 408  | `REQUEST_TIMEOUT` | запрос отменён или истёк по таймауту                  |
 | 409  | `CONFLICT`        | email уже зарегистрирован                             |
 | 422  | `VALIDATION_ERROR`| нарушены правила валидации данных                     |
@@ -177,7 +219,15 @@ go test -race ./...
 неизвестные поля — `400 Bad Request`.
 
 `PUT` заменяет все изменяемые поля. Если `status` не передан, текущий статус
-сохраняется.
+сохраняется. Если `status` передан, переход проверяется по тем же правилам
+воронки, что и для этапов (`ValidateStatusTransition`), внутри транзакции с
+`SELECT ... FOR UPDATE`: откат назад, повтор текущего статуса и переход из
+`offer`/`rejected` возвращают `422`. В `POST /applications` пустой `status`
+по-прежнему означает `applied`, явно переданный валидный статус сохраняется.
+
+Ошибки роутера `404 Not Found` и `405 Method Not Allowed` (неизвестный путь или
+неподдерживаемый метод) возвращаются в том же JSON-формате с кодами
+`NOT_FOUND` и `METHOD_NOT_ALLOWED`.
 
 ### Фильтрация
 
@@ -312,6 +362,41 @@ curl -i -X DELETE http://localhost:8080/applications/6f1c1f0e-0d3a-4a3c-9f0b-1f2
   -H "Authorization: Bearer $TOKEN"
 ```
 
+Добавить этап собеседования (статус отклика обновится в той же транзакции):
+
+```bash
+curl -i -X POST http://localhost:8080/applications/6f1c1f0e-0d3a-4a3c-9f0b-1f2e3d4c5b6a/stages \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "stage_type": "screening",
+    "stage_date": "2026-01-02T15:04:05Z",
+    "result": "passed",
+    "notes": "короткий созвон с рекрутером"
+  }'
+```
+
+Попытка откатить статус назад (например, `technical → screening`) вернёт `422`:
+
+```json
+{
+  "error": {
+    "code": "VALIDATION_ERROR",
+    "message": "validation failed",
+    "fields": {
+      "status": "cannot transition from technical to screening"
+    }
+  }
+}
+```
+
+Получить историю этапов отклика:
+
+```bash
+curl http://localhost:8080/applications/6f1c1f0e-0d3a-4a3c-9f0b-1f2e3d4c5b6a/stages \
+  -H "Authorization: Bearer $TOKEN"
+```
+
 ## Что не входит в текущий этап
 
 Пагинация списка, фильтры по компании, refresh-токены и logout,
@@ -322,4 +407,6 @@ JSON-контракт, единый формат ошибок, фильтрац�
 и маппинг ошибок на подставных сервисах; `internal/service/auth_test.go` —
 bcrypt, конфликт email, одинаковые ошибки входа и валидацию токенов;
 `internal/service/application_test.go` — сбор ошибок валидации по всем полям
-и фильтрацию. Запуск: `go test -race ./...`.
+и фильтрацию; `internal/service/stage_test.go` — полную матрицу переходов
+статусов (включая `rejected` и `offer`) и поведение сервиса этапов.
+Запуск: `go test -race ./...`.

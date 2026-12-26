@@ -13,6 +13,8 @@ import (
 type fakeApplicationRepo struct {
 	lastStatus *domain.Status
 	created    domain.CreateApplicationInput
+	existing   domain.Application
+	updated    bool
 }
 
 func (f *fakeApplicationRepo) Create(_ context.Context, userID uuid.UUID, in domain.CreateApplicationInput) (domain.Application, error) {
@@ -29,12 +31,33 @@ func (f *fakeApplicationRepo) GetByID(context.Context, uuid.UUID, uuid.UUID) (do
 	return domain.Application{}, nil
 }
 
-func (f *fakeApplicationRepo) Update(_ context.Context, userID, id uuid.UUID, in domain.UpdateApplicationInput) (domain.Application, error) {
-	return domain.Application{ID: id, UserID: userID, Company: in.Company, Position: in.Position}, nil
-}
-
 func (f *fakeApplicationRepo) Delete(context.Context, uuid.UUID, uuid.UUID) error {
 	return nil
+}
+
+func (f *fakeApplicationRepo) WithinTx(_ context.Context, fn func(tx ApplicationTx) error) error {
+	return fn(&fakeApplicationTx{repo: f})
+}
+
+type fakeApplicationTx struct {
+	repo *fakeApplicationRepo
+}
+
+func (t *fakeApplicationTx) GetApplicationForUpdate(context.Context, uuid.UUID, uuid.UUID) (domain.Application, error) {
+	return t.repo.existing, nil
+}
+
+func (t *fakeApplicationTx) UpdateApplication(_ context.Context, userID, id uuid.UUID, in domain.UpdateApplicationInput) (domain.Application, error) {
+	t.repo.updated = true
+	app := t.repo.existing
+	app.ID = id
+	app.UserID = userID
+	app.Company = in.Company
+	app.Position = in.Position
+	if in.Status != nil {
+		app.Status = *in.Status
+	}
+	return app, nil
 }
 
 func TestCreateValidationCollectsAllFields(t *testing.T) {
@@ -102,6 +125,47 @@ func TestUpdateValidation(t *testing.T) {
 		if validationErr.Fields[field] == "" {
 			t.Errorf("missing error for field %q: %+v", field, validationErr.Fields)
 		}
+	}
+}
+
+func TestUpdateRejectsStatusRollback(t *testing.T) {
+	repo := &fakeApplicationRepo{existing: domain.Application{ID: uuid.New(), Status: domain.StatusTechnical}}
+	svc := NewApplicationService(repo)
+	status := domain.StatusScreening
+
+	_, err := svc.Update(context.Background(), uuid.New(), repo.existing.ID, domain.UpdateApplicationInput{
+		Company:  "Acme",
+		Position: "Go Dev",
+		Status:   &status,
+	})
+
+	var validationErr *domain.ValidationError
+	if !errors.As(err, &validationErr) {
+		t.Fatalf("expected ValidationError, got %v", err)
+	}
+	if validationErr.Fields["status"] == "" {
+		t.Fatalf("expected status field error, got %+v", validationErr.Fields)
+	}
+	if repo.updated {
+		t.Fatal("update must not be written on invalid transition")
+	}
+}
+
+func TestUpdateAllowsForwardStatusTransition(t *testing.T) {
+	repo := &fakeApplicationRepo{existing: domain.Application{ID: uuid.New(), Status: domain.StatusApplied}}
+	svc := NewApplicationService(repo)
+	status := domain.StatusTechnical
+
+	app, err := svc.Update(context.Background(), uuid.New(), repo.existing.ID, domain.UpdateApplicationInput{
+		Company:  "Acme",
+		Position: "Go Dev",
+		Status:   &status,
+	})
+	if err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	if !repo.updated || app.Status != domain.StatusTechnical {
+		t.Fatalf("update not applied: updated=%v status=%q", repo.updated, app.Status)
 	}
 }
 
