@@ -45,10 +45,11 @@ const (
 		WHERE application_id = $1
 		ORDER BY stage_date ASC, id ASC`
 
-	queryApplicationOwned = `
-		SELECT EXISTS (
-			SELECT 1 FROM applications WHERE id = $1 AND user_id = $2
-		)`
+	queryLockApplicationForShare = `
+		SELECT id
+		FROM applications
+		WHERE id = $1 AND user_id = $2
+		FOR SHARE`
 )
 
 // NewStageRepository returns a stage repository backed by the given pool.
@@ -79,15 +80,38 @@ func (r *StageRepositoryPG) WithinTx(ctx context.Context, fn func(tx service.Sta
 // by stage_date ascending. Returns domain.ErrNotFound when the application is
 // missing or belongs to another user.
 func (r *StageRepositoryPG) ListByApplication(ctx context.Context, userID, applicationID uuid.UUID) ([]domain.Stage, error) {
-	var owned bool
-	if err := r.pool.QueryRow(ctx, queryApplicationOwned, applicationID, userID).Scan(&owned); err != nil {
+	// The ownership check and the stage read share one transaction: the
+	// FOR SHARE row lock keeps the application alive until the list is read,
+	// so a concurrent DELETE can not slip in between the check and the query.
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin list stages tx: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	var lockedID uuid.UUID
+	err = tx.QueryRow(ctx, queryLockApplicationForShare, applicationID, userID).Scan(&lockedID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, domain.ErrNotFound
+		}
 		return nil, fmt.Errorf("check application ownership: %w", err)
 	}
-	if !owned {
-		return nil, domain.ErrNotFound
+
+	stages, err := listStages(ctx, tx, applicationID)
+	if err != nil {
+		return nil, err
 	}
 
-	rows, err := r.pool.Query(ctx, queryListStages, applicationID)
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit list stages tx: %w", err)
+	}
+
+	return stages, nil
+}
+
+func listStages(ctx context.Context, tx pgx.Tx, applicationID uuid.UUID) ([]domain.Stage, error) {
+	rows, err := tx.Query(ctx, queryListStages, applicationID)
 	if err != nil {
 		return nil, fmt.Errorf("list stages: %w", err)
 	}

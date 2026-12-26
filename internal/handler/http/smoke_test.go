@@ -110,6 +110,9 @@ func (f *fakeService) Update(_ context.Context, userID, id uuid.UUID, in domain.
 	}
 	app.Company, app.Position = in.Company, in.Position
 	if in.Status != nil {
+		if err := service.ValidateStatusTransition(app.Status, *in.Status); err != nil {
+			return domain.Application{}, err
+		}
 		app.Status = *in.Status
 	}
 	f.apps[id] = app
@@ -466,6 +469,73 @@ func TestStageEndpoints(t *testing.T) {
 	rec = doRequest(t, router, authHeader, http.MethodGet, "/applications/not-a-uuid/stages", "")
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("bad stage application id: got %d body %s", rec.Code, rec.Body)
+	}
+}
+
+func TestRouterErrorsUseJSONFormat(t *testing.T) {
+	svc := &fakeService{apps: map[uuid.UUID]domain.Application{}}
+	router, tokens := newTestRouter(svc, newFakeAuthService())
+	authHeader := bearerToken(t, tokens, uuid.New())
+
+	cases := []struct {
+		name   string
+		method string
+		path   string
+		status int
+		code   string
+	}{
+		{name: "not found route", method: http.MethodGet, path: "/no-such-route", status: http.StatusNotFound, code: "NOT_FOUND"},
+		{name: "method not allowed", method: http.MethodPatch, path: "/applications", status: http.StatusMethodNotAllowed, code: "METHOD_NOT_ALLOWED"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := doRequest(t, router, authHeader, tc.method, tc.path, "")
+			if rec.Code != tc.status {
+				t.Fatalf("status = %d, want %d (body %s)", rec.Code, tc.status, rec.Body)
+			}
+			if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+				t.Fatalf("Content-Type = %q, want application/json", ct)
+			}
+			errResp := decodeErrorResponse(t, rec)
+			if errResp.Error.Code != tc.code || errResp.Error.Message == "" {
+				t.Fatalf("error = %+v, want code %q", errResp.Error, tc.code)
+			}
+		})
+	}
+}
+
+func TestUpdateRejectsStatusRollback(t *testing.T) {
+	userID := uuid.New()
+	svc := &fakeService{apps: map[uuid.UUID]domain.Application{}}
+	router, tokens := newTestRouter(svc, newFakeAuthService())
+	authHeader := bearerToken(t, tokens, userID)
+
+	rec := doRequest(t, router, authHeader, http.MethodPost, "/applications",
+		`{"company":"Acme","position":"Go Dev"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create: got %d body %s", rec.Code, rec.Body)
+	}
+	var created applicationResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode application: %v", err)
+	}
+	path := "/applications/" + created.ID.String()
+
+	rec = doRequest(t, router, authHeader, http.MethodPut, path,
+		`{"company":"Acme","position":"Go Dev","status":"technical"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("forward transition: got %d body %s", rec.Code, rec.Body)
+	}
+
+	rec = doRequest(t, router, authHeader, http.MethodPut, path,
+		`{"company":"Acme","position":"Go Dev","status":"screening"}`)
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("rollback: got %d body %s", rec.Code, rec.Body)
+	}
+	errResp := decodeErrorResponse(t, rec)
+	if errResp.Error.Code != "VALIDATION_ERROR" || errResp.Error.Fields["status"] == "" {
+		t.Fatalf("unexpected rollback error: %s", rec.Body)
 	}
 }
 

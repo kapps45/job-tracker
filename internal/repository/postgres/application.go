@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/kapps45/job-tracker/internal/domain"
+	"github.com/kapps45/job-tracker/internal/service"
 )
 
 // ApplicationRepositoryPG implements the service.ApplicationRepository
@@ -102,11 +103,41 @@ func (r *ApplicationRepositoryPG) GetByID(ctx context.Context, userID, id uuid.U
 	return scanApplication(row, "get application")
 }
 
-// Update replaces the mutable fields of an application owned by userID and
-// returns the stored row. Nil optional fields and a nil status are carried
-// over by COALESCE, so the whole update is a single atomic statement.
-func (r *ApplicationRepositoryPG) Update(ctx context.Context, userID, id uuid.UUID, in domain.UpdateApplicationInput) (domain.Application, error) {
-	row := r.pool.QueryRow(ctx, queryUpdateApplication,
+// WithinTx runs fn inside a single transaction. The transaction is rolled back
+// on any error and committed only when fn returns nil.
+func (r *ApplicationRepositoryPG) WithinTx(ctx context.Context, fn func(tx service.ApplicationTx) error) error {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin application tx: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	if err := fn(&applicationTx{tx: tx}); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit application tx: %w", err)
+	}
+	return nil
+}
+
+type applicationTx struct {
+	tx pgx.Tx
+}
+
+// GetApplicationForUpdate locks the application row owned by userID so that
+// concurrent updates and stage inserts serialize on it.
+func (t *applicationTx) GetApplicationForUpdate(ctx context.Context, userID, id uuid.UUID) (domain.Application, error) {
+	row := t.tx.QueryRow(ctx, queryGetApplicationForUpdate, id, userID)
+	return scanApplication(row, "lock application")
+}
+
+// UpdateApplication replaces the mutable fields of an application owned by
+// userID and returns the stored row. Nil optional fields and a nil status are
+// carried over by COALESCE, so the whole update is a single atomic statement.
+func (t *applicationTx) UpdateApplication(ctx context.Context, userID, id uuid.UUID, in domain.UpdateApplicationInput) (domain.Application, error) {
+	row := t.tx.QueryRow(ctx, queryUpdateApplication,
 		id,
 		userID,
 		in.Company,
