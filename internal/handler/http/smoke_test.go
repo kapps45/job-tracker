@@ -195,9 +195,78 @@ func validateFakeCredentials(email, password string) error {
 	return nil
 }
 
+type fakeStageService struct {
+	apps   *fakeService
+	mu     sync.Mutex
+	stages map[uuid.UUID][]domain.Stage
+	fail   error
+}
+
+func newFakeStageService(apps *fakeService) *fakeStageService {
+	return &fakeStageService{apps: apps, stages: map[uuid.UUID][]domain.Stage{}}
+}
+
+func (f *fakeStageService) Create(_ context.Context, userID, applicationID uuid.UUID, in domain.CreateStageInput) (domain.Stage, error) {
+	if f.fail != nil {
+		return domain.Stage{}, f.fail
+	}
+	if !in.StageType.Valid() {
+		return domain.Stage{}, &domain.ValidationError{Fields: map[string]string{"stage_type": "must be one of: screening, technical, final, offer, rejected"}}
+	}
+	if in.StageDate.IsZero() {
+		return domain.Stage{}, &domain.ValidationError{Fields: map[string]string{"stage_date": "is required"}}
+	}
+	newStatus, ok := domain.StatusForStageType(in.StageType)
+	if !ok {
+		return domain.Stage{}, &domain.ValidationError{Fields: map[string]string{"stage_type": "invalid"}}
+	}
+
+	f.apps.mu.Lock()
+	defer f.apps.mu.Unlock()
+	app, ok := f.apps.apps[applicationID]
+	if !ok || app.UserID != userID {
+		return domain.Stage{}, domain.ErrNotFound
+	}
+	if err := service.ValidateStatusTransition(app.Status, newStatus); err != nil {
+		return domain.Stage{}, err
+	}
+
+	stage := domain.Stage{
+		ID:            uuid.New(),
+		ApplicationID: applicationID,
+		StageType:     in.StageType,
+		StageDate:     in.StageDate,
+		Result:        in.Result,
+		Notes:         in.Notes,
+	}
+	f.mu.Lock()
+	f.stages[applicationID] = append(f.stages[applicationID], stage)
+	f.mu.Unlock()
+
+	app.Status = newStatus
+	f.apps.apps[applicationID] = app
+	return stage, nil
+}
+
+func (f *fakeStageService) List(_ context.Context, userID, applicationID uuid.UUID) ([]domain.Stage, error) {
+	if f.fail != nil {
+		return nil, f.fail
+	}
+	f.apps.mu.RLock()
+	app, ok := f.apps.apps[applicationID]
+	f.apps.mu.RUnlock()
+	if !ok || app.UserID != userID {
+		return nil, domain.ErrNotFound
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := append([]domain.Stage(nil), f.stages[applicationID]...)
+	return out, nil
+}
+
 func newTestRouter(svc *fakeService, auth service.AuthService) (http.Handler, *service.TokenManager) {
 	tokens := service.NewTokenManager(testJWTSecret)
-	router := NewRouter(svc, auth, tokens, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	router := NewRouter(svc, newFakeStageService(svc), auth, tokens, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	return router, tokens
 }
 
@@ -291,6 +360,112 @@ func TestRoutes(t *testing.T) {
 	}
 	if rec := do(http.MethodDelete, "/applications/"+id, ""); rec.Code != http.StatusNotFound {
 		t.Fatalf("delete missing: got %d", rec.Code)
+	}
+}
+
+func TestStageEndpoints(t *testing.T) {
+	userID := uuid.New()
+	svc := &fakeService{apps: map[uuid.UUID]domain.Application{}}
+	router, tokens := newTestRouter(svc, newFakeAuthService())
+	authHeader := bearerToken(t, tokens, userID)
+
+	rec := doRequest(t, router, authHeader, http.MethodPost, "/applications",
+		`{"company":"Acme","position":"Go Dev"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create application: got %d body %s", rec.Code, rec.Body)
+	}
+	var created applicationResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode application: %v", err)
+	}
+	appPath := "/applications/" + created.ID.String() + "/stages"
+
+	rec = doRequest(t, router, authHeader, http.MethodPost, appPath,
+		`{"stage_type":"screening","stage_date":"2026-01-02T15:04:05Z","notes":"call"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create stage: got %d body %s", rec.Code, rec.Body)
+	}
+	var stage stageResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &stage); err != nil {
+		t.Fatalf("decode stage: %v", err)
+	}
+	if stage.StageType != "screening" || stage.ApplicationID != created.ID {
+		t.Fatalf("unexpected stage: %+v", stage)
+	}
+
+	// The application status follows the stage type.
+	rec = doRequest(t, router, authHeader, http.MethodGet, "/applications/"+created.ID.String(), "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get application: got %d", rec.Code)
+	}
+	var updated applicationResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &updated); err != nil {
+		t.Fatalf("decode application: %v", err)
+	}
+	if updated.Status != "screening" {
+		t.Fatalf("application status = %q, want screening", updated.Status)
+	}
+
+	// Backwards transition is rejected with 422 in the unified error format.
+	rec = doRequest(t, router, authHeader, http.MethodPost, appPath,
+		`{"stage_type":"screening","stage_date":"2026-01-03T15:04:05Z"}`)
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("backwards transition: got %d body %s", rec.Code, rec.Body)
+	}
+	errResp := decodeErrorResponse(t, rec)
+	if errResp.Error.Code != "VALIDATION_ERROR" || errResp.Error.Fields["status"] == "" {
+		t.Fatalf("unexpected transition error: %s", rec.Body)
+	}
+
+	// Invalid stage date format is rejected with 422.
+	rec = doRequest(t, router, authHeader, http.MethodPost, appPath,
+		`{"stage_type":"technical","stage_date":"not-a-date"}`)
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("bad date: got %d body %s", rec.Code, rec.Body)
+	}
+
+	// Unknown stage type is rejected.
+	rec = doRequest(t, router, authHeader, http.MethodPost, appPath,
+		`{"stage_type":"bogus","stage_date":"2026-01-03T15:04:05Z"}`)
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("bogus stage type: got %d body %s", rec.Code, rec.Body)
+	}
+
+	// List stages of the application.
+	rec = doRequest(t, router, authHeader, http.MethodGet, appPath, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list stages: got %d body %s", rec.Code, rec.Body)
+	}
+	var list stageListResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatalf("decode stage list: %v", err)
+	}
+	if list.Total != 1 || len(list.Stages) != 1 {
+		t.Fatalf("unexpected stage list: %+v", list)
+	}
+
+	// Another user can not create or read stages of this application.
+	otherHeader := bearerToken(t, tokens, uuid.New())
+	rec = doRequest(t, router, otherHeader, http.MethodPost, appPath,
+		`{"stage_type":"technical","stage_date":"2026-01-03T15:04:05Z"}`)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("foreign create stage: got %d body %s", rec.Code, rec.Body)
+	}
+	rec = doRequest(t, router, otherHeader, http.MethodGet, appPath, "")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("foreign list stages: got %d body %s", rec.Code, rec.Body)
+	}
+
+	// Missing application returns 404.
+	rec = doRequest(t, router, authHeader, http.MethodGet, "/applications/"+uuid.NewString()+"/stages", "")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("missing application stages: got %d body %s", rec.Code, rec.Body)
+	}
+
+	// Invalid application id returns 400.
+	rec = doRequest(t, router, authHeader, http.MethodGet, "/applications/not-a-uuid/stages", "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad stage application id: got %d body %s", rec.Code, rec.Body)
 	}
 }
 

@@ -15,8 +15,9 @@ import (
 // NewRouter wires the HTTP routes together with the middleware chain.
 // Public auth routes are open; every /applications* route is wrapped with
 // AuthMiddleware.
-func NewRouter(svc service.ApplicationService, auth service.AuthService, tokens *service.TokenManager, logger *slog.Logger) http.Handler {
+func NewRouter(svc service.ApplicationService, stageSvc service.StageService, auth service.AuthService, tokens *service.TokenManager, logger *slog.Logger) http.Handler {
 	h := &applicationHandler{svc: svc, logger: logger}
+	s := &stageHandler{svc: stageSvc, logger: logger}
 	a := &authHandler{svc: auth, logger: logger}
 
 	mux := http.NewServeMux()
@@ -29,6 +30,8 @@ func NewRouter(svc service.ApplicationService, auth service.AuthService, tokens 
 	mux.Handle("GET /applications/{id}", requireAuth(http.HandlerFunc(h.get)))
 	mux.Handle("PUT /applications/{id}", requireAuth(http.HandlerFunc(h.update)))
 	mux.Handle("DELETE /applications/{id}", requireAuth(http.HandlerFunc(h.delete)))
+	mux.Handle("POST /applications/{id}/stages", requireAuth(http.HandlerFunc(s.create)))
+	mux.Handle("GET /applications/{id}/stages", requireAuth(http.HandlerFunc(s.list)))
 
 	return logRequests(logger, recoverPanics(logger, mux))
 }
